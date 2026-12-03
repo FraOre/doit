@@ -867,3 +867,67 @@ func equalStringSlices(a, b []string) bool {
 	}
 	return true
 }
+
+func TestStdinPipeFile(t *testing.T) {
+	dir := t.TempDir()
+	r := New()
+	script := writeScript(t, "upper.sh", "#!/bin/sh\ntr a-z A-Z\n")
+
+	t.Run("mutually exclusive", func(t *testing.T) {
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pr.Close()
+		defer pw.Close()
+		got, runErr := r.Run(context.Background(), Spec{
+			Path: script, Dir: dir, Env: testEnv(t, nil, nil),
+			Stdin: []byte("x"), StdinFile: pr,
+		})
+		if runErr != nil || got.Started || !strings.Contains(got.LaunchError, "mutually exclusive") {
+			t.Fatalf("expected mutual-exclusion rejection, got res=%+v err=%v", got, runErr)
+		}
+		// An explicitly empty byte slice is still a Stdin value and
+		// must also be rejected alongside a pipe.
+		got, runErr = r.Run(context.Background(), Spec{
+			Path: script, Dir: dir, Env: testEnv(t, nil, nil),
+			Stdin: []byte{}, StdinFile: pr,
+		})
+		if runErr != nil || got.Started || !strings.Contains(got.LaunchError, "mutually exclusive") {
+			t.Fatalf("expected mutual-exclusion rejection for empty slice, got res=%+v err=%v", got, runErr)
+		}
+	})
+
+	t.Run("pipe delivery", func(t *testing.T) {
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pr.Close()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer pw.Close()
+			_, _ = pw.Write([]byte("hello pipe"))
+		}()
+		res, err := r.Run(context.Background(), Spec{
+			Path: script, Dir: dir, Env: testEnv(t, nil, nil), StdinFile: pr,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-done
+		if !res.SafeHandoff() {
+			t.Fatalf("expected safe handoff, got %+v", res)
+		}
+		if string(res.Stdout) != "HELLO PIPE" {
+			t.Fatalf("pipe stdin mismatch: %q", res.Stdout)
+		}
+		// The runner closes only its duplicated copy: the caller's read
+		// end handed over as StdinFile must still be open. (The write
+		// end belongs to the test writer above, which already closed it.)
+		if _, err := pr.Stat(); err != nil {
+			t.Fatalf("caller read end was closed by the runner: %v", err)
+		}
+	})
+}

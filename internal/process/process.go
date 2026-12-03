@@ -33,6 +33,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -95,6 +96,12 @@ type Spec struct {
 	Env []string
 	// Stdin carries exact input bytes; nil gives the child no stdin data.
 	Stdin []byte
+	// StdinFile supplies a caller-owned pipe read end as the child's
+	// stdin for interactive protocols. It is mutually exclusive with
+	// Stdin: reject specs that supply both. The runner closes its own
+	// copy after start; the caller owns the write end and must close
+	// it on every path.
+	StdinFile *os.File
 	// Timeout bounds the run; zero means no runner deadline (context still applies).
 	Timeout time.Duration
 	// MaxOutput bounds each captured stream in bytes; <=0 selects the default.
@@ -325,12 +332,28 @@ func (r *Runner) invoke(ctx context.Context, spec Spec, maxOut int64) (Result, e
 			return res, nil
 		}
 		cmd.Stdin = stdinR
+	} else if spec.StdinFile != nil {
+		// Duplicate the caller's handle: the runner owns and closes
+		// only its own copy after start, never the caller's file.
+		dupFD, err := syscall.Dup(int(spec.StdinFile.Fd()))
+		if err != nil {
+			stdoutW.Close()
+			stderrW.Close()
+			res.LaunchError = "process: cannot duplicate stdin pipe: " + shortErr(err)
+			return res, nil
+		}
+		cmd.Stdin = os.NewFile(uintptr(dupFD), spec.StdinFile.Name())
 	}
 	if serr := cmd.Start(); serr != nil {
 		stdoutW.Close()
 		stderrW.Close()
 		if stdinW != nil {
 			stdinW.Close()
+		}
+		if cmd.Stdin != nil {
+			if f, ok := cmd.Stdin.(*os.File); ok {
+				f.Close()
+			}
 		}
 		res.LaunchError = "process: launch failed: " + shortErr(serr)
 		return res, nil
@@ -641,6 +664,9 @@ func closedChan(ch chan struct{}) bool {
 func checkSpec(spec Spec, maxOut int64) (string, bool) {
 	if spec.Env == nil {
 		return "process: child environment must be explicit", true
+	}
+	if spec.StdinFile != nil && spec.Stdin != nil {
+		return "process: stdin pipe and stdin bytes are mutually exclusive", true
 	}
 	if spec.Path == "" {
 		return "process: executable path is empty", true

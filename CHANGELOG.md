@@ -17,3 +17,4 @@ The project intends to follow Semantic Versioning.
 - Bootstrap CLI with stable `help` and `version` output.
 - Credential-free CI for formatting, vet, tests and build.
 - Internal single-process runner with group cleanup evidence.
+- Private Git checkpoint primitives: isolated store, candidate sealing and compare-and-swap publication.
