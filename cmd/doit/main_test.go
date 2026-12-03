@@ -2,12 +2,16 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
 
 func TestVersionAndHelp(t *testing.T) {
-	topHelp := "Usage: doit <command>\n\nCommands\n  help [COMMAND]  Show help\n  version         Show the doit version\n"
+	topHelp := "Usage: doit <command>\n\nCommands\n  help [COMMAND]  Show help\n  version         Show the doit version\n  validate        Validate a plan and print approval inputs\n"
 	tests := []struct {
 		name       string
 		args       []string
@@ -19,6 +23,7 @@ func TestVersionAndHelp(t *testing.T) {
 		{name: "help prints top help", args: []string{"help"}, wantStatus: 0, wantStdout: topHelp},
 		{name: "help help prints usage", args: []string{"help", "help"}, wantStatus: 0, wantStdout: "Usage: doit help [COMMAND]\n"},
 		{name: "help version prints usage", args: []string{"help", "version"}, wantStatus: 0, wantStdout: "Usage: doit version\n"},
+		{name: "help validate prints usage", args: []string{"help", "validate"}, wantStatus: 0, wantStdout: "Usage: doit [--state-dir DIR] validate --plan FILE [--repo DIR] [--config FILE] [--base REV] [--json]\n"},
 		{name: "version prints dev", args: []string{"version"}, wantStatus: 0, wantStdout: "doit dev\n"},
 		{name: "unknown help topic", args: []string{"help", "unknown"}, wantStatus: 2, wantStderr: "unknown"},
 		{name: "help version extra", args: []string{"help", "version", "extra"}, wantStatus: 2, wantStderr: "extra"},
@@ -65,4 +70,213 @@ func TestVersionAndHelp(t *testing.T) {
 	if len(helpOutputs) == 2 && helpOutputs[0] != helpOutputs[1] {
 		t.Fatalf("top-level help differs between empty argv and help: %q vs %q", helpOutputs[0], helpOutputs[1])
 	}
+}
+
+func gitForCLI(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = []string{"GIT_TERMINAL_PROMPT=0", "PATH=" + os.Getenv("PATH")}
+	var out, errb bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errb
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("git %v: %v %s", args, err, errb.String())
+	}
+	return out.String()
+}
+
+func cleanPATHForCLI(t *testing.T, extra string) {
+	t.Helper()
+	orig := os.Getenv("PATH")
+	var keep []string
+	for _, p := range filepath.SplitList(orig) {
+		if p != "" && filepath.IsAbs(p) {
+			keep = append(keep, p)
+		}
+	}
+	if extra != "" {
+		keep = append([]string{extra}, keep...)
+	}
+	t.Setenv("PATH", strings.Join(keep, ":"))
+}
+
+func setupCLIRepo(t *testing.T) (repoDir, planPath, configPath, stateDir, head string) {
+	t.Helper()
+	repoDir = t.TempDir()
+	gitForCLI(t, repoDir, "init", "-q")
+	gitForCLI(t, repoDir, "config", "user.email", "t@t.t")
+	gitForCLI(t, repoDir, "config", "user.name", "t")
+	os.WriteFile(filepath.Join(repoDir, "f.txt"), []byte("hello\n"), 0o644)
+	gitForCLI(t, repoDir, "add", ".")
+	gitForCLI(t, repoDir, "commit", "-qm", "feat: init")
+	head = strings.TrimSpace(gitForCLI(t, repoDir, "rev-parse", "HEAD"))
+	binDir := t.TempDir()
+	for _, n := range []string{"dev-tool", "rev-tool", "gate-tool"} {
+		os.WriteFile(filepath.Join(binDir, n), []byte("#!/bin/sh\nexit 0\n"), 0o755)
+	}
+	cleanPATHForCLI(t, binDir)
+	gateAbs := filepath.Join(binDir, "gate-tool")
+	devAbs := filepath.Join(binDir, "dev-tool")
+	revAbs := filepath.Join(binDir, "rev-tool")
+	planJSON := `{"version": 1, "title": "Test plan", "objectives": ["Provide stable validation."], "tasks": [
+	  {"id": "alpha", "title": "Alpha", "instructions": "Implement alpha.", "depends_on": ["beta"], "acceptance_criteria": ["alpha-ok: Works."], "constraints": [], "commit_message": "feat: implement alpha", "verification": [{"name": "tests", "argv": ["` + gateAbs + `", "--ok"], "cwd": "."}]},
+	  {"id": "beta", "title": "Beta", "instructions": "Implement beta.", "depends_on": [], "acceptance_criteria": ["beta-ok: Works."], "constraints": [], "commit_message": "feat: implement beta", "verification": [{"name": "build", "argv": ["` + gateAbs + `", "build"], "cwd": "."}]}
+	]}`
+	planPath = filepath.Join(t.TempDir(), "plan.json")
+	os.WriteFile(planPath, []byte(planJSON), 0o644)
+	configJSON := `{"version": 1, "developer": {"argv": ["` + devAbs + `"], "model": "provider/model"}, "reviewer": {"argv": ["` + revAbs + `"], "model": "gpt-6.2-sol"}}`
+	configPath = filepath.Join(t.TempDir(), "doit.local.json")
+	os.WriteFile(configPath, []byte(configJSON), 0o644)
+	stateDir = filepath.Join(t.TempDir(), "state")
+	return repoDir, planPath, configPath, stateDir, head
+}
+
+func TestValidateCLI(t *testing.T) {
+	repoDir, planPath, configPath, stateDir, head := setupCLIRepo(t)
+
+	runValidate := func(extra ...string) (int, string, string) {
+		args := append([]string{"--state-dir", stateDir, "validate", "--plan", planPath, "--repo", repoDir, "--config", configPath}, extra...)
+		var stdout, stderr bytes.Buffer
+		status := run(args, &stdout, &stderr)
+		return status, stdout.String(), stderr.String()
+	}
+
+	t.Run("human mode", func(t *testing.T) {
+		status, out, errOut := runValidate()
+		if status != 0 {
+			t.Fatalf("status=%d stderr=%q", status, errOut)
+		}
+		if errOut != "" {
+			t.Fatalf("stderr=%q want empty", errOut)
+		}
+		for _, want := range []string{"approval_digest:", "plan_sha256:", "config_sha256:", "base_commit:", "task_order:"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("human output missing %q in %q", want, out)
+			}
+		}
+		// Executable fingerprints required: digest inputs must be displayed.
+		for _, want := range []string{"git_path:", "git_sha256:", "developer_path:", "developer_sha256:", "reviewer_path:", "reviewer_sha256:", "verification[0]_path:", "verification[0]_sha256:"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("human output missing executable fingerprint %q in %q", want, out)
+			}
+		}
+		if !strings.Contains(out, "alpha,beta") {
+			t.Fatalf("task order not in plan order: %q", out)
+		}
+		if !strings.Contains(out, head) {
+			t.Fatalf("base %q not in output %q", head, out)
+		}
+	})
+
+	t.Run("json mode reproducible", func(t *testing.T) {
+		status, out, errOut := runValidate("--json")
+		if status != 0 {
+			t.Fatalf("status=%d stderr=%q", status, errOut)
+		}
+		if errOut != "" {
+			t.Fatalf("stderr not empty: %q", errOut)
+		}
+		var got map[string]any
+		if err := json.Unmarshal([]byte(out), &got); err != nil {
+			t.Fatalf("invalid JSON: %v in %q", err, out)
+		}
+		if int(got["version"].(float64)) != 1 {
+			t.Fatalf("version != 1")
+		}
+		for _, k := range []string{"approval_digest", "plan_sha256", "config_sha256", "base_commit", "task_order"} {
+			if _, ok := got[k]; !ok {
+				t.Fatalf("missing field %s", k)
+			}
+		}
+		if got["base_commit"] != head {
+			t.Fatalf("base %v != %s", got["base_commit"], head)
+		}
+		order := got["task_order"].([]any)
+		if len(order) != 2 || order[0] != "alpha" || order[1] != "beta" {
+			t.Fatalf("task order = %v", order)
+		}
+		status2, out2, _ := runValidate("--json")
+		if status2 != 0 || out2 != out {
+			t.Fatalf("not reproducible: %q vs %q", out, out2)
+		}
+		// Human and JSON digests agree.
+		_, humanOut, _ := runValidate()
+		var humanDigest string
+		for _, line := range strings.Split(humanOut, "\n") {
+			if strings.HasPrefix(line, "approval_digest:") {
+				humanDigest = strings.TrimSpace(strings.TrimPrefix(line, "approval_digest:"))
+			}
+		}
+		if humanDigest != got["approval_digest"] {
+			t.Fatalf("human %q != json %q", humanDigest, got["approval_digest"])
+		}
+	})
+
+	t.Run("misuse", func(t *testing.T) {
+		cases := [][]string{
+			{"validate"},
+			{"validate", "--plan", planPath, "--unknown"},
+			{"validate", "--plan", planPath, "--repo", repoDir, "--config", configPath, "extra"},
+			{"--state-dir", stateDir, "validate", "--plan", planPath, "--json", "--json"},
+			{"validate", "--plan", planPath, "--repo", repoDir, "--config", configPath, "--state-dir", "../doit-review-state"},
+			{"--state-dir", "../doit-review-state", "validate", "--plan", planPath, "--repo", repoDir, "--config", configPath},
+		}
+		for i, c := range cases {
+			var stdout, stderr bytes.Buffer
+			// Prepend global state-dir handling: cases already include validate; ensure state-dir present for isolation.
+			args := c
+			if len(c) == 0 || c[0] != "--state-dir" {
+				// run() supports --state-dir inside validate flags too.
+				args = append([]string{"--state-dir", stateDir}, c...)
+			}
+			_ = i
+			if got := run(args, &stdout, &stderr); got != 2 {
+				t.Fatalf("case %v status=%d want 2", c, got)
+			} else {
+				if stdout.String() != "" {
+					t.Fatalf("case %v stdout=%q want empty", c, stdout.String())
+				}
+				if stderr.String() == "" || !strings.HasSuffix(stderr.String(), "\n") {
+					t.Fatalf("case %v stderr=%q want newline-terminated", c, stderr.String())
+				}
+			}
+		}
+	})
+
+	t.Run("invalid input", func(t *testing.T) {
+		bad := filepath.Join(t.TempDir(), "bad.json")
+		os.WriteFile(bad, []byte(`{"version": 1}`), 0o644)
+		var stdout, stderr bytes.Buffer
+		if got := run([]string{"--state-dir", stateDir, "validate", "--plan", bad, "--repo", repoDir, "--config", configPath}, &stdout, &stderr); got != 2 {
+			t.Fatalf("status=%d want 2", got)
+		}
+		if stdout.String() != "" {
+			t.Fatalf("stdout=%q want empty", stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "validate:") {
+			t.Fatalf("stderr=%q want validate prefix", stderr.String())
+		}
+	})
+
+	t.Run("secret redaction", func(t *testing.T) {
+		sentinel := "SECRET-SENTINEL-cli-xyz-12345"
+		raw, _ := os.ReadFile(configPath)
+		var m map[string]any
+		json.Unmarshal(raw, &m)
+		m["developer"].(map[string]any)["env"] = map[string]any{"TOKEN": sentinel}
+		b, _ := json.Marshal(m)
+		secretCfg := filepath.Join(t.TempDir(), "secret.json")
+		os.WriteFile(secretCfg, b, 0o644)
+		for _, extra := range [][]string{{}, {"--json"}} {
+			args := append([]string{"--state-dir", stateDir, "validate", "--plan", planPath, "--repo", repoDir, "--config", secretCfg}, extra...)
+			var stdout, stderr bytes.Buffer
+			if got := run(args, &stdout, &stderr); got != 0 {
+				t.Fatalf("status=%d stderr=%q", got, stderr.String())
+			}
+			if strings.Contains(stdout.String(), sentinel) || strings.Contains(stderr.String(), sentinel) {
+				t.Fatalf("secret leaked in CLI output")
+			}
+		}
+	})
 }

@@ -69,10 +69,11 @@ direct integration with AI provider APIs.
 
 ## Available CLI
 
-The bootstrap CLI is implemented with stable help and version output:
+The CLI is implemented with stable help, version and validate output:
 
     doit help
     doit version
+    doit [--state-dir DIR] validate --plan FILE [--repo DIR] [--config FILE] [--base REV] [--json]
 
 Credential-free CI runs formatting, vet, tests and build on Linux and
 macOS.
@@ -80,10 +81,9 @@ macOS.
 ## Planned CLI
 
 The following commands describe the intended user interface.
-They are not implemented yet (except `help` and `version` above).
+They are not implemented yet (except `help`, `version` and `validate` above).
 
     doit init
-    doit validate
     doit start
     doit status
     doit logs
