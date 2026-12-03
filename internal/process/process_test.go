@@ -923,11 +923,44 @@ func TestStdinPipeFile(t *testing.T) {
 		if string(res.Stdout) != "HELLO PIPE" {
 			t.Fatalf("pipe stdin mismatch: %q", res.Stdout)
 		}
-		// The runner closes only its duplicated copy: the caller's read
-		// end handed over as StdinFile must still be open. (The write
-		// end belongs to the test writer above, which already closed it.)
+		// The read end remains caller-owned after the child exits.
 		if _, err := pr.Stat(); err != nil {
 			t.Fatalf("caller read end was closed by the runner: %v", err)
 		}
 	})
+}
+
+func TestStdinPipeFileInheritedOnce(t *testing.T) {
+	const childArg = "stdin-descriptor-check"
+	if os.Args[len(os.Args)-1] == childArg {
+		var stdin syscall.Stat_t
+		if err := syscall.Fstat(0, &stdin); err != nil {
+			t.Fatal(err)
+		}
+		for fd := 3; fd < 128; fd++ {
+			var other syscall.Stat_t
+			if syscall.Fstat(fd, &other) == nil && other.Dev == stdin.Dev && other.Ino == stdin.Ino {
+				t.Fatalf("stdin pipe also inherited as fd %d", fd)
+			}
+		}
+		return
+	}
+
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pr.Close()
+	defer pw.Close()
+	result, err := New().Run(context.Background(), Spec{
+		Path: executable, Args: []string{"-test.run=^TestStdinPipeFileInheritedOnce$", "--", childArg},
+		Dir: t.TempDir(), Env: testEnv(t, nil, nil), StdinFile: pr, Timeout: 5 * time.Second,
+	})
+	if err != nil || !result.SafeHandoff() || result.ExitCode != 0 {
+		t.Fatalf("child descriptor check failed: result=%+v err=%v\n%s%s", result, err, result.Stdout, result.Stderr)
+	}
 }

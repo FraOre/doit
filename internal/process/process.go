@@ -33,7 +33,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -98,9 +97,7 @@ type Spec struct {
 	Stdin []byte
 	// StdinFile supplies a caller-owned pipe read end as the child's
 	// stdin for interactive protocols. It is mutually exclusive with
-	// Stdin: reject specs that supply both. The runner closes its own
-	// copy after start; the caller owns the write end and must close
-	// it on every path.
+	// Stdin. The caller remains responsible for closing both pipe ends.
 	StdinFile *os.File
 	// Timeout bounds the run; zero means no runner deadline (context still applies).
 	Timeout time.Duration
@@ -321,9 +318,8 @@ func (r *Runner) invoke(ctx context.Context, spec Spec, maxOut int64) (Result, e
 	cmd.Stderr = stderrW
 	// Own a fresh group so signals reach exactly our descendants.
 	setGroupAttr(cmd)
-	var stdinW *os.File
+	var stdinR, stdinW *os.File
 	if len(spec.Stdin) > 0 {
-		var stdinR *os.File
 		stdinR, stdinW, err = os.Pipe()
 		if err != nil {
 			stdoutW.Close()
@@ -333,39 +329,22 @@ func (r *Runner) invoke(ctx context.Context, spec Spec, maxOut int64) (Result, e
 		}
 		cmd.Stdin = stdinR
 	} else if spec.StdinFile != nil {
-		// Duplicate the caller's handle: the runner owns and closes
-		// only its own copy after start, never the caller's file.
-		dupFD, err := syscall.Dup(int(spec.StdinFile.Fd()))
-		if err != nil {
-			stdoutW.Close()
-			stderrW.Close()
-			res.LaunchError = "process: cannot duplicate stdin pipe: " + shortErr(err)
-			return res, nil
-		}
-		cmd.Stdin = os.NewFile(uintptr(dupFD), spec.StdinFile.Name())
+		cmd.Stdin = spec.StdinFile
 	}
-	if serr := cmd.Start(); serr != nil {
-		stdoutW.Close()
-		stderrW.Close()
+	startErr := cmd.Start()
+	// Close only the runner's pipe endpoints. The child has its own stdin
+	// descriptor after start, and the caller retains any supplied file.
+	stdoutW.Close()
+	stderrW.Close()
+	if stdinR != nil {
+		stdinR.Close()
+	}
+	if startErr != nil {
 		if stdinW != nil {
 			stdinW.Close()
 		}
-		if cmd.Stdin != nil {
-			if f, ok := cmd.Stdin.(*os.File); ok {
-				f.Close()
-			}
-		}
-		res.LaunchError = "process: launch failed: " + shortErr(serr)
+		res.LaunchError = "process: launch failed: " + shortErr(startErr)
 		return res, nil
-	}
-	// The child holds its own copies; close the parent writers so EOF is
-	// observable, and the stdin reader which now belongs to the child.
-	stdoutW.Close()
-	stderrW.Close()
-	if cmd.Stdin != nil {
-		if f, ok := cmd.Stdin.(*os.File); ok {
-			f.Close()
-		}
 	}
 
 	in := &invocation{

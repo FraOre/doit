@@ -1107,70 +1107,73 @@ func TestReviewTransitionGuards(t *testing.T) {
 	if got := strings.TrimSpace(sh(t, reviewPath, "rev-parse", "HEAD")); got != fx.head {
 		t.Fatalf("refused transition moved the review checkout to %q", got)
 	}
-	// Ignored local state blocks the transition in both file/directory
-	// directions: an ignored file where the candidate tracks a directory,
-	// and an ignored directory where the candidate tracks a file. The
-	// ignore rules live only in the review checkout (a local .gitignore
-	// that also ignores itself) so the developer worktree is unaffected.
-	writeFile(t, filepath.Join(reviewPath, "sub", ".gitignore"), "clash\ndatadir/\n.gitignore\n")
-	writeFile(t, filepath.Join(reviewPath, "sub", "clash"), "local\n")
-	if err := os.MkdirAll(filepath.Join(reviewPath, "sub", "datadir"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	writeFile(t, filepath.Join(reviewPath, "sub", "datadir", "inner.txt"), "local\n")
-	writeFile(t, filepath.Join(devPath, "sub", "clash", "inner.txt"), "tracked\n")
-	writeFile(t, filepath.Join(devPath, "sub", "datadir"), "tracked-file\n")
-	writeFile(t, filepath.Join(devPath, "sub", "datadir"), "tracked\n")
-	candidate2, _, err := store.Seal(ctx, "alpha", "2", "feat: implement alpha", fx.parentEnv)
-	if err != nil {
-		t.Fatalf("Seal failed: %v", err)
-	}
-	reviewIndexBefore := devIndexHash(t, reviewPath)
-	if _, err := store.EnsureReview(ctx, "alpha", fx.head, candidate2, fx.parentEnv); err == nil {
-		t.Fatalf("EnsureReview overwrote ignored local state")
-	} else {
-		mustContain(t, err, "transition refused")
-	}
-	if b, err := os.ReadFile(filepath.Join(reviewPath, "sub", "clash")); err != nil || string(b) != "local\n" {
-		t.Fatalf("ignored local state was not preserved: %q %v", b, err)
-	}
-	// The refused checkout keeps its exact HEAD and index too.
-	if got := strings.TrimSpace(sh(t, reviewPath, "rev-parse", "HEAD")); got != fx.head {
-		t.Fatalf("refused transition moved the review checkout to %q", got)
-	}
-	if got := devIndexHash(t, reviewPath); got != reviewIndexBefore {
-		t.Fatalf("refused transition rewrote the review index")
-	}
-	if b, err := os.ReadFile(filepath.Join(reviewPath, "sub", "datadir", "inner.txt")); err != nil || string(b) != "local\n" {
-		t.Fatalf("ignored directory contents were not preserved: %q %v", b, err)
-	}
-	if got := strings.TrimSpace(sh(t, reviewPath, "rev-parse", "HEAD")); got != fx.head {
-		t.Fatalf("refused transition moved the review checkout to %q", got)
-	}
-	// Clearing the ignored state unblocks the same transition.
-	if err := os.RemoveAll(filepath.Join(reviewPath, "sub")); err != nil {
-		t.Fatal(err)
-	}
-	// A noncolliding ignored file stays local to the checkout and is
-	// never staged into any candidate.
+	// A noncolliding ignored file stays local to the review checkout.
 	writeFile(t, filepath.Join(reviewPath, "notes.ignored"), "local\n")
-	moved, err := store.EnsureReview(ctx, "alpha", fx.head, candidate2, fx.parentEnv)
+	moved, err := store.EnsureReview(ctx, "alpha", fx.head, candidate, fx.parentEnv)
 	if err != nil {
 		t.Fatalf("EnsureReview move failed: %v", err)
 	}
 	if moved != reviewPath {
 		t.Fatalf("review path moved: %q", moved)
 	}
-	if got := strings.TrimSpace(sh(t, reviewPath, "rev-parse", "HEAD")); got != candidate2 {
-		t.Fatalf("review HEAD = %q, want %q", got, candidate2)
+	if got := strings.TrimSpace(sh(t, reviewPath, "rev-parse", "HEAD")); got != candidate {
+		t.Fatalf("review HEAD = %q, want %q", got, candidate)
 	}
 	if b, err := os.ReadFile(filepath.Join(reviewPath, "notes.ignored")); err != nil || string(b) != "local\n" {
 		t.Fatalf("noncolliding ignored file did not survive the transition: %q %v", b, err)
 	}
-	if out := strings.TrimSpace(sh(t, store.storePath, "ls-tree", "-r", "--name-only", candidate2)); strings.Contains(out, "notes.ignored") {
-		t.Fatalf("ignored scratch file leaked into the candidate: %q", out)
+	verifyPath, err := store.EnsureVerify(ctx, "alpha", candidate, "1", fx.parentEnv)
+	if err != nil {
+		t.Fatal(err)
 	}
-	_ = candidate
+	if _, err := os.Lstat(filepath.Join(verifyPath, "notes.ignored")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ignored review file leaked into verification: %v", err)
+	}
+}
+
+func TestReviewTransitionIgnoredCollisions(t *testing.T) {
+	for _, tc := range []struct{ name, incoming, ignored string }{
+		{"file over directory", "sub/clash", "sub/clash/local.txt"},
+		{"directory over file", "sub/clash/tracked.txt", "sub/clash"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			fx := setupFixture(t)
+			store, err := InitStore(ctx, fx.res, filepath.Join(t.TempDir(), "run"), fx.parentEnv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			devPath, parent, err := store.PrepareDev(ctx, "alpha", fx.parentEnv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(devPath, tc.incoming), "tracked\n")
+			candidate, _, err := store.Seal(ctx, "alpha", "1", "feat: implement alpha", fx.parentEnv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reviewPath, err := store.EnsureReview(ctx, "alpha", "", parent, fx.parentEnv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(reviewPath, "sub", ".gitignore"), "clash\n.gitignore\n")
+			ignoredPath := filepath.Join(reviewPath, tc.ignored)
+			writeFile(t, ignoredPath, "local\n")
+			indexBefore := devIndexHash(t, reviewPath)
+
+			_, err = store.EnsureReview(ctx, "alpha", parent, candidate, fx.parentEnv)
+			mustContain(t, err, "transition refused")
+			if got := strings.TrimSpace(sh(t, reviewPath, "rev-parse", "HEAD")); got != parent {
+				t.Fatalf("refused transition moved the review checkout to %q", got)
+			}
+			if got := devIndexHash(t, reviewPath); got != indexBefore {
+				t.Fatal("refused transition rewrote the review index")
+			}
+			if b, err := os.ReadFile(ignoredPath); err != nil || string(b) != "local\n" {
+				t.Fatalf("ignored local state was not preserved: %q %v", b, err)
+			}
+		})
+	}
 }
 
 // Finding 4: symlink containment uses resolved paths, so an ignored
@@ -1431,47 +1434,42 @@ func TestDestinationPreflight(t *testing.T) {
 		t.Fatalf("InitStore failed: %v", err)
 	}
 	regBefore := registrations()
-	for _, op := range []struct {
+	operations := []struct {
 		name string
 		run  func() error
 	}{
 		{"PrepareDev", func() error { _, _, err := store.PrepareDev(ctx, "alpha", fx.parentEnv); return err }},
 		{"EnsureVerify", func() error { _, err := store.EnsureVerify(ctx, "alpha", fx.head, "1", fx.parentEnv); return err }},
 		{"EnsureReview", func() error { _, err := store.EnsureReview(ctx, "alpha", "", fx.head, fx.parentEnv); return err }},
-	} {
-		if err := op.run(); err == nil {
-			t.Fatalf("%s accepted a destination inside the source checkout", op.name)
-		} else {
-			mustContain(t, err, "symlink")
-		}
-		if got := registrations(); got != regBefore {
-			t.Fatalf("%s changed worktree registrations: %q", op.name, got)
-		}
 	}
-	if _, err := os.Lstat(filepath.Join(runDir, "tasks", "alpha")); !os.IsNotExist(err) {
-		t.Fatalf("refused destination was created inside the source")
-	}
-	assertSourceUnchanged(t, fx.src, before)
-
-	// An outside-run target and a dangling intermediate link fail the
-	// same way: a symlink component is never traversed.
 	outside := t.TempDir()
-	for _, target := range []string{outside, filepath.Join(base, "no-such-dir")} {
-		if err := os.Remove(filepath.Join(runDir, "tasks")); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(target, filepath.Join(runDir, "tasks")); err != nil {
-			t.Fatal(err)
-		}
-		if _, _, err := store.PrepareDev(ctx, "alpha", fx.parentEnv); err == nil {
-			t.Fatalf("PrepareDev traversed a symlink to %q", target)
-		} else {
-			mustContain(t, err, "symlink")
-		}
-	}
-	assertSourceUnchanged(t, fx.src, before)
-	if got := registrations(); got != regBefore {
-		t.Fatalf("worktree registrations changed: %q", got)
+	dangling := filepath.Join(base, "no-such-dir")
+	tasks := filepath.Join(runDir, "tasks")
+	for _, tc := range []struct{ name, target, absent string }{
+		{"inside source", srcSub, filepath.Join(srcSub, "alpha")},
+		{"outside run", outside, filepath.Join(outside, "alpha")},
+		{"dangling", dangling, dangling},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.Remove(tasks); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(tc.target, tasks); err != nil {
+				t.Fatal(err)
+			}
+			for _, op := range operations {
+				t.Run(op.name, func(t *testing.T) {
+					mustContain(t, op.run(), "symlink")
+					if got := registrations(); got != regBefore {
+						t.Fatalf("worktree registrations changed: %q", got)
+					}
+					if _, err := os.Lstat(tc.absent); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("refused destination was created at %q: %v", tc.absent, err)
+					}
+					assertSourceUnchanged(t, fx.src, before)
+				})
+			}
+		})
 	}
 
 	// A symlink at the final checkout path is refused, not followed.
@@ -1788,9 +1786,9 @@ func txnWrapper(t *testing.T, realGit, storePath, mode, body string) string {
 // transaction cannot redirect the update, whether its referent matches
 // the expected tip or points elsewhere.
 func TestPublishSymlinkSwapRefused(t *testing.T) {
-	for _, tc := range []struct{ name, plant string }{
-		{"expected-referent", "\"$REAL\" -C \"$STORE\" symbolic-ref refs/heads/doit-approved refs/doit/base"},
-		{"unrelated-referent", "\"$REAL\" -C \"$STORE\" update-ref refs/doit/other \"$BASE\" >/dev/null && \"$REAL\" -C \"$STORE\" symbolic-ref refs/heads/doit-approved refs/doit/other"},
+	for _, tc := range []struct{ name, referent string }{
+		{"expected-referent", BaseRef},
+		{"unrelated-referent", "refs/doit/other"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -1808,7 +1806,10 @@ func TestPublishSymlinkSwapRefused(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Seal failed: %v", err)
 			}
-			plant := strings.ReplaceAll(tc.plant, "$BASE", fx.head)
+			if tc.referent != BaseRef {
+				sh(t, store.storePath, "update-ref", tc.referent, fx.head)
+			}
+			plant := "\"$REAL\" -C \"$STORE\" symbolic-ref " + ApprovedRef + " " + tc.referent + " || exit 1"
 			wrapper := txnWrapper(t, fx.git, store.storePath, tc.name, plant+"\nexec \"$REAL\" \"$@\"")
 			store.gitExe = wrapper
 			_, err = store.Publish(ctx, "alpha", "1", fx.head, candidate, fx.head, fx.parentEnv)
@@ -1816,8 +1817,11 @@ func TestPublishSymlinkSwapRefused(t *testing.T) {
 				t.Fatalf("Publish advanced through a swapped symbolic ref")
 			}
 			store.gitExe = fx.git
-			if got := strings.TrimSpace(sh(t, store.storePath, "symbolic-ref", "-q", ApprovedRef)); got == "" || strings.HasPrefix(got, "fatal") {
-				t.Fatalf("symbolic approved ref was not preserved: %q", got)
+			if got := strings.TrimSpace(sh(t, store.storePath, "symbolic-ref", "--no-recurse", ApprovedRef)); got != tc.referent {
+				t.Fatalf("symbolic approved ref target = %q, want %q", got, tc.referent)
+			}
+			if got := strings.TrimSpace(sh(t, store.storePath, "rev-parse", "--verify", tc.referent)); got != fx.head {
+				t.Fatalf("symbolic ref target %q moved to %q, want %q", tc.referent, got, fx.head)
 			}
 			if got := strings.TrimSpace(sh(t, store.storePath, "rev-parse", "--verify", BaseRef)); got != fx.head {
 				t.Fatalf("pinned base ref moved to %q", got)
@@ -1827,6 +1831,76 @@ func TestPublishSymlinkSwapRefused(t *testing.T) {
 			}
 			if len(collectLocks(t, store.storePath)) != 0 {
 				t.Fatalf("transaction left locks behind")
+			}
+		})
+	}
+}
+
+func TestPublishRefDirectoryEscapeRefused(t *testing.T) {
+	for _, timing := range []string{"before transaction", "during transaction launch"} {
+		t.Run(timing, func(t *testing.T) {
+			ctx := context.Background()
+			fx := setupFixture(t)
+			store, err := InitStore(ctx, fx.res, filepath.Join(t.TempDir(), "run"), fx.parentEnv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dev, parent, err := store.PrepareDev(ctx, "alpha", fx.parentEnv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(dev, "f.txt"), "new content\n")
+			candidate, _, err := store.Seal(ctx, "alpha", "1", "feat: capture change", fx.parentEnv)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// A regular source ref with the expected OID passes the
+			// transaction's OID checks if its parent directory is followed.
+			sh(t, fx.src, "update-ref", ApprovedRef, parent)
+			sourceBefore := snapSource(t, fx.src)
+			sourceRef := filepath.Join(fx.src, ".git", filepath.FromSlash(ApprovedRef))
+			sourceRefBefore := hashFile(t, sourceRef)
+			sourceHeads := filepath.Dir(sourceRef)
+			privateHeads := filepath.Dir(filepath.Join(store.storePath, filepath.FromSlash(ApprovedRef)))
+			savedHeads := privateHeads + "-saved"
+
+			var body string
+			if timing == "before transaction" {
+				if err := os.Rename(privateHeads, savedHeads); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(sourceHeads, privateHeads); err != nil {
+					t.Fatal(err)
+				}
+				// Preflight must refuse before launching update-ref.
+				body = "echo 'unexpected transaction launch' >&2; exit 97"
+			} else {
+				// Install the symlink after preflight and let real Git
+				// prepare, so the check under the locks must catch it.
+				quotedHeads := "'" + strings.ReplaceAll(sourceHeads, "'", "'\\''") + "'"
+				body = "mv \"$STORE/refs/heads\" \"$STORE/refs/heads-saved\" && " +
+					"ln -s " + quotedHeads + " \"$STORE/refs/heads\" || exit 1"
+			}
+			store.gitExe = txnWrapper(t, fx.git, store.storePath, timing, body)
+			_, err = store.Publish(ctx, "alpha", "1", parent, candidate, parent, fx.parentEnv)
+			mustContain(t, err, "unsafe ref directory for "+ApprovedRef)
+			mustContain(t, err, "symlink")
+			if errors.Is(err, ErrPublicationUncertain) {
+				t.Fatalf("refusal before commit reported an uncertain outcome: %v", err)
+			}
+			if got, err := os.Readlink(privateHeads); err != nil || got != sourceHeads {
+				t.Fatalf("ref directory symlink = %q, %v, want %q", got, err, sourceHeads)
+			}
+			if got := hashFile(t, sourceRef); got != sourceRefBefore {
+				t.Fatal("publication changed the source ref")
+			}
+			assertSourceUnchanged(t, fx.src, sourceBefore)
+			if locks := collectLocks(t, sourceHeads); len(locks) != 0 {
+				t.Fatalf("transaction left source ref locks behind: %v", locks)
+			}
+			if locks := collectLocks(t, store.storePath); len(locks) != 0 {
+				t.Fatalf("transaction left private ref locks behind: %v", locks)
 			}
 		})
 	}
@@ -1964,6 +2038,9 @@ func TestPublishCancellation(t *testing.T) {
 	if !strings.Contains(err.Error(), "timed out") && !strings.Contains(err.Error(), "cancelled") {
 		t.Fatalf("cancellation reported as success path: %v", err)
 	}
+	if errors.Is(err, ErrPublicationUncertain) {
+		t.Fatalf("cancellation before commit reported uncertain publication: %v", err)
+	}
 	store.gitExe = fx.git
 	if tip, _ := store.ApprovedTip(ctx, fx.parentEnv); tip != fx.head {
 		t.Fatalf("cancelled publish moved the approved tip to %q", tip)
@@ -1996,6 +2073,7 @@ func TestPublishSplitAck(t *testing.T) {
 	}
 	emulate := "while IFS= read -r line; do\n" +
 		"case \"$line\" in\n" +
+		"start) printf 'start: ok\\n';;\n" +
 		"prepare) printf 'prepare'; sleep 0.5; printf ': ok\\n';;\n" +
 		"commit) printf 'commit: ok\\n'; exit 0;;\n" +
 		"abort) printf 'abort: ok\\n'; exit 0;;\n" +
@@ -2371,6 +2449,139 @@ func TestPublishNoAckRejected(t *testing.T) {
 	store.gitExe = fx.git
 	if tip, _ := store.ApprovedTip(ctx, fx.parentEnv); tip != fx.head {
 		t.Fatalf("unacknowledged transaction moved the approved tip to %q", tip)
+	}
+}
+
+func TestPublishRequiresOrderedCompleteAcknowledgements(t *testing.T) {
+	ctx := context.Background()
+	fx := setupFixture(t)
+	store, err := InitStore(ctx, fx.res, filepath.Join(t.TempDir(), "run"), fx.parentEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, parent, err := store.PrepareDev(ctx, "alpha", fx.parentEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dev, "f.txt"), "new content\n")
+	candidate, _, err := store.Seal(ctx, "alpha", "1", "feat: capture change", fx.parentEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name, script string
+		uncertain    bool
+	}{
+		{"unterminated commit", `while IFS= read -r line; do
+case "$line" in
+start) printf 'start: ok\n';;
+prepare) printf 'prepare: ok\n';;
+commit) printf 'commit: ok'; exit 0;;
+esac
+done`, true},
+		{"commit without prepare", `printf 'start: ok\ncommit: ok\n'; exit 0`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store.gitExe = txnWrapper(t, fx.git, store.storePath, "bad-ack", tc.script)
+			defer func() { store.gitExe = fx.git }()
+			_, err := store.Publish(ctx, "alpha", "1", parent, candidate, parent, fx.parentEnv)
+			mustContain(t, err, "acknowledgement")
+			if uncertain := errors.Is(err, ErrPublicationUncertain); uncertain != tc.uncertain {
+				t.Fatalf("publication uncertainty = %t, want %t: %v", uncertain, tc.uncertain, err)
+			}
+			if got := strings.TrimSpace(sh(t, store.storePath, "rev-parse", ApprovedRef)); got != parent {
+				t.Fatalf("approved tip = %s, want %s", got, parent)
+			}
+		})
+	}
+}
+
+func TestPublishUncertainAfterCommit(t *testing.T) {
+	ctx := context.Background()
+	fx := setupFixture(t)
+	store, err := InitStore(ctx, fx.res, filepath.Join(t.TempDir(), "run"), fx.parentEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, parent, err := store.PrepareDev(ctx, "alpha", fx.parentEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dev, "f.txt"), "new content\n")
+	candidate, _, err := store.Seal(ctx, "alpha", "1", "feat: capture change", fx.parentEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Let real Git update the approved ref before failing the managed command.
+	store.gitExe = txnWrapper(t, fx.git, store.storePath, "exit-after-commit", `"$REAL" "$@" || exit $?; exit 23`)
+	_, err = store.Publish(ctx, "alpha", "1", parent, candidate, parent, fx.parentEnv)
+	if !errors.Is(err, ErrPublicationUncertain) {
+		t.Fatalf("Publish error = %v, want ErrPublicationUncertain", err)
+	}
+	mustContain(t, err, "exit 23")
+	if got := strings.TrimSpace(sh(t, store.storePath, "rev-parse", ApprovedRef)); got != candidate {
+		t.Fatalf("approved tip = %s, want committed candidate %s", got, candidate)
+	}
+}
+
+func TestReviewRejectsRelativeAdminEscape(t *testing.T) {
+	ctx := context.Background()
+	fx := setupFixture(t)
+	store, err := InitStore(ctx, fx.res, filepath.Join(t.TempDir(), "run"), fx.parentEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, parent, err := store.PrepareDev(ctx, "alpha", fx.parentEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(dev, "f.txt"), "new content\n")
+	candidate, _, err := store.Seal(ctx, "alpha", "1", "feat: capture change", fx.parentEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	review, err := store.EnsureReview(ctx, "alpha", "", parent, fx.parentEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := strings.TrimSpace(sh(t, review, "rev-parse", "--absolute-git-dir"))
+	rel, err := filepath.Rel(review, filepath.Dir(admin))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gitFile := filepath.Join(review, ".git")
+	writeFile(t, gitFile, "gitdir: "+rel+"/"+filepath.Base(admin)+"\n")
+	if err := store.CheckCheckout(ctx, review, parent, fx.parentEnv); err != nil {
+		t.Fatalf("valid relative Git pointer refused: %v", err)
+	}
+
+	foreign := filepath.Join(fx.src, ".git", filepath.Base(admin))
+	if err := os.CopyFS(foreign, os.DirFS(admin)); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(foreign, "commondir"), store.storePath+"\n")
+	aliasTarget := filepath.Join(fx.src, ".git", "deeper")
+	if err := os.Mkdir(aliasTarget, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(aliasTarget, filepath.Join(filepath.Dir(admin), "alias")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, gitFile, "gitdir: "+rel+"/alias/../"+filepath.Base(admin)+"\n")
+	gotAdmin := strings.TrimSpace(sh(t, review, "rev-parse", "--absolute-git-dir"))
+	if !samePath(gotAdmin, foreign) {
+		t.Fatalf("Git resolves fixture to %q, want %q", gotAdmin, foreign)
+	}
+	indexPath := filepath.Join(foreign, "index")
+	indexBefore := hashFile(t, indexPath)
+	headPath := filepath.Join(foreign, "HEAD")
+	headBefore := hashFile(t, headPath)
+	_, err = store.EnsureReview(ctx, "alpha", parent, candidate, fx.parentEnv)
+	mustContain(t, err, "owned")
+	if hashFile(t, indexPath) != indexBefore || hashFile(t, headPath) != headBefore {
+		t.Fatal("refusal changed escaped index or HEAD")
 	}
 }
 

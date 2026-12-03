@@ -17,13 +17,13 @@ package workspace
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/FraOre/doit/internal/process"
@@ -86,6 +86,10 @@ type PublishResult struct {
 	// Tip is the approved tip after the call.
 	Tip string
 }
+
+// ErrPublicationUncertain means commit was sent to the transaction and its
+// outcome requires reconciliation before another publication attempt.
+var ErrPublicationUncertain = errors.New("workspace: publication outcome uncertain")
 
 // InitStore creates a private bare repository under the caller-supplied run
 // directory, fetches the exact validated base commit into BaseRef and
@@ -835,8 +839,8 @@ func (s *Store) Publish(ctx context.Context, taskID, attempt, taskParent, candid
 			"verify "+ApprovedRef+" "+expectedOld,
 			"prepare",
 		)
-		if err := s.runTxn(ctx, parentEnv, script, inspect); err != nil {
-			return PublishResult{}, fmt.Errorf("workspace: no-change publication failed: %v", err)
+		if err := s.runTxn(ctx, parentEnv, script, attemptRef, inspect); err != nil {
+			return PublishResult{}, fmt.Errorf("workspace: no-change publication failed: %w", err)
 		}
 		return PublishResult{NoChange: true, Tip: current}, nil
 	}
@@ -859,8 +863,11 @@ func (s *Store) Publish(ctx context.Context, taskID, attempt, taskParent, candid
 		"update "+ApprovedRef+" "+candidate+" "+expectedOld,
 		"prepare",
 	)
-	if err := s.runTxn(ctx, parentEnv, script, inspect); err != nil {
-		return PublishResult{}, fmt.Errorf("workspace: approved ref compare-and-swap failed: %v", err)
+	if err := s.runTxn(ctx, parentEnv, script, attemptRef, inspect); err != nil {
+		if errors.Is(err, ErrPublicationUncertain) {
+			return PublishResult{}, err
+		}
+		return PublishResult{}, fmt.Errorf("workspace: approved ref compare-and-swap failed: %w", err)
 	}
 	return PublishResult{Tip: candidate}, nil
 }
@@ -905,104 +912,74 @@ func (s *Store) requireDirectRef(ctx context.Context, ref string, parentEnv []st
 	return nil
 }
 
-// txnAck watches one managed Git stdout stream for the complete,
-// exact "prepare: ok" acknowledgement line. It never blocks the output
-// pump, stays bounded, and never matches a substring of a longer line.
-type txnAck struct {
-	mu   sync.Mutex
-	buf  []byte
-	done chan struct{}
-	once sync.Once
-}
-
-// feed appends one output chunk and signals once a complete line exactly
-// equal to the acknowledgement has arrived. Split chunks accumulate;
-// an overlong line without a newline is discarded fail-closed.
-func (w *txnAck) feed(chunk []byte) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	select {
-	case <-w.done:
-		return
-	default:
-	}
-	w.buf = append(w.buf, chunk...)
-	for {
-		i := bytes.IndexByte(w.buf, '\n')
-		if i < 0 {
-			break
-		}
-		if string(w.buf[:i]) == "prepare: ok" {
-			w.once.Do(func() { close(w.done) })
-			w.buf = nil
-			return
-		}
-		w.buf = append(w.buf[:0], w.buf[i+1:]...)
-	}
-	const maxPending = 4096
-	if len(w.buf) > maxPending {
-		w.buf = nil
-	}
-}
-
-// hasCommitAck reports whether the transaction output contains a complete
-// line exactly equal to the commit acknowledgement. Substrings of longer
-// lines and missing acknowledgements never count.
-func hasCommitAck(out []byte) bool {
-	for _, line := range bytes.Split(out, []byte{'\n'}) {
-		if string(line) == "commit: ok" {
-			return true
-		}
-	}
-	return false
-}
+const (
+	txnPreparedOutput  = "start: ok\nprepare: ok\n"
+	txnCommittedOutput = txnPreparedOutput + "commit: ok\n"
+)
 
 // runTxn executes one managed `git update-ref --stdin` transaction: it
 // streams the script, waits for the prepare acknowledgement, runs
 // inspect while Git holds the prepared locks, then commits or aborts.
 // Success requires the commit acknowledgement, zero exit, complete
-// output and confirmed cleanup. An unconfirmed outcome after sending
-// commit reports uncertain cleanup and keeps the runner fence.
-func (s *Store) runTxn(ctx context.Context, parentEnv []string, script []string, inspect func() error) error {
+// output and confirmed cleanup. The runner retains its cleanup fence.
+func (s *Store) runTxn(ctx context.Context, parentEnv []string, script []string, attemptRef string, inspect func() error) (txnErr error) {
+	if err := s.checkPublicationRefDirectories(attemptRef); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, gitTimeout)
+	defer cancel()
+	env, err := childEnv(parentEnv, nil)
+	if err != nil {
+		return err
+	}
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		return fmt.Errorf("workspace: cannot create transaction pipe: %v", err)
 	}
 	defer pr.Close()
-	env, err := childEnv(parentEnv, nil)
-	if err != nil {
-		return err
+	deadline, _ := ctx.Deadline()
+	if err := pw.SetWriteDeadline(deadline); err != nil {
+		pw.Close()
+		return fmt.Errorf("workspace: cannot set transaction pipe deadline: %w", err)
 	}
-	ack := &txnAck{done: make(chan struct{})}
+	prepared := make(chan bool, 1)
+	remaining := txnPreparedOutput
 	runDone := make(chan struct{})
 	writerDone := make(chan struct{})
-	var aborted error
+	var aborted, writeErr error
+	var commitSent bool
 	go func() {
 		defer close(writerDone)
 		defer pw.Close()
-		if deadline, ok := ctx.Deadline(); ok {
-			// Best effort: pipe writes share the transaction deadline so
-			// a stalled child cannot block coordination.
-			_ = pw.SetWriteDeadline(deadline)
-		}
 		for _, line := range script {
-			if _, err := pw.Write([]byte(line + "\n")); err != nil {
+			if _, writeErr = pw.WriteString(line + "\n"); writeErr != nil {
 				return
 			}
 		}
 		select {
-		case <-ack.done:
+		case ok := <-prepared:
+			if !ok {
+				return
+			}
 		case <-ctx.Done():
 			return
 		case <-runDone:
 			return
 		}
+		if err := s.checkPublicationRefDirectories(attemptRef); err != nil {
+			aborted = err
+			return // EOF aborts the explicit Git transaction.
+		}
 		if err := inspect(); err != nil {
 			aborted = err
-			_, _ = pw.Write([]byte("abort\n"))
-			return
+			return // EOF aborts the explicit Git transaction.
 		}
-		_, _ = pw.Write([]byte("commit\n"))
+		if ctx.Err() == nil {
+			const commitCommand = "commit\n"
+			var written int
+			written, writeErr = pw.WriteString(commitCommand)
+			commitSent = written == len(commitCommand)
+		}
 	}()
 	globalFlags := []string{
 		"--no-pager", "--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects",
@@ -1017,10 +994,30 @@ func (s *Store) runTxn(ctx context.Context, parentEnv []string, script []string,
 		Timeout:   gitTimeout,
 		MaxOutput: s.maxOutput,
 		StdinFile: pr,
-		OnStdout:  ack.feed,
+		OnStdout: func(chunk []byte) {
+			// The stdout pump consumes the fixed prefix in place and
+			// signals the writer once without blocking.
+			if remaining == "" {
+				return
+			}
+			if !strings.HasPrefix(remaining, string(chunk)) {
+				remaining = ""
+				prepared <- false
+				return
+			}
+			remaining = remaining[len(chunk):]
+			if remaining == "" {
+				prepared <- true
+			}
+		},
 	})
 	close(runDone)
 	<-writerDone
+	defer func() {
+		if commitSent && txnErr != nil {
+			txnErr = fmt.Errorf("%w: %w", ErrPublicationUncertain, txnErr)
+		}
+	}()
 	if runErr != nil {
 		return fmt.Errorf("workspace: update-ref: %w", runErr)
 	}
@@ -1036,7 +1033,7 @@ func (s *Store) runTxn(ctx context.Context, parentEnv []string, script []string,
 	if res.Cleanup != process.CleanupConfirmed {
 		return fmt.Errorf("workspace: update-ref: uncertain cleanup: %s", res.CleanupDetail)
 	}
-	if res.StdoutTruncated {
+	if res.StdoutTruncated || res.StderrTruncated {
 		return fmt.Errorf("workspace: update-ref: output truncated, refusing to proceed")
 	}
 	if res.ExitCode != 0 {
@@ -1052,8 +1049,26 @@ func (s *Store) runTxn(ctx context.Context, parentEnv []string, script []string,
 	if aborted != nil {
 		return aborted
 	}
-	if !hasCommitAck(res.Stdout) {
+	if writeErr != nil {
+		return fmt.Errorf("workspace: update-ref: missing commit acknowledgement after pipe write failure: %w", writeErr)
+	}
+	if !commitSent || string(res.Stdout) != txnCommittedOutput {
 		return fmt.Errorf("workspace: update-ref: missing commit acknowledgement")
+	}
+	return nil
+}
+
+// checkPublicationRefDirectories keeps Git's ref lock and update paths
+// inside the owned private store, even when the loose ref itself is regular.
+func (s *Store) checkPublicationRefDirectories(attemptRef string) error {
+	if err := s.checkStoreIdentity(); err != nil {
+		return err
+	}
+	for _, ref := range []string{BaseRef, attemptRef, ApprovedRef} {
+		dir := filepath.Dir(filepath.Join(s.storePath, filepath.FromSlash(ref)))
+		if err := s.preflightDestination(dir); err != nil {
+			return fmt.Errorf("workspace: unsafe ref directory for %s: %w", ref, err)
+		}
 	}
 	return nil
 }
@@ -1165,25 +1180,34 @@ func (s *Store) linkedGitDir(canonWorktree string) (string, error) {
 	if err != nil {
 		return "", notOwned
 	}
-	rest, ok := strings.CutPrefix(strings.TrimSpace(string(content)), "gitdir: ")
+	rest, ok := strings.CutPrefix(strings.TrimRight(string(content), "\r\n"), "gitdir: ")
 	if !ok || rest == "" {
 		return "", notOwned
 	}
 	linked := rest
 	if !filepath.IsAbs(linked) {
-		linked = filepath.Join(canonWorktree, linked)
+		// Preserve the spelling Git resolves. Join would erase ".."
+		// before symlinks in a relative Git pointer can be resolved.
+		linked = canonWorktree + "/" + linked
 	}
-	inside, err := pathWithinDir(s.storePath, linked)
-	if err != nil || !inside {
+	linked, err = filepath.EvalSymlinks(linked)
+	if err != nil {
+		return "", notOwned
+	}
+	adminRoot := filepath.Join(s.storePath, "worktrees")
+	if fi, err := os.Lstat(adminRoot); err != nil || !fi.IsDir() || !samePath(filepath.Dir(linked), adminRoot) {
+		return "", notOwned
+	}
+	if fi, err := os.Stat(linked); err != nil || !fi.IsDir() {
 		return "", notOwned
 	}
 	commonRaw, err := os.ReadFile(filepath.Join(linked, "commondir"))
 	if err != nil {
 		return "", notOwned
 	}
-	common := strings.TrimSpace(string(commonRaw))
+	common := strings.TrimRight(string(commonRaw), "\r\n")
 	if !filepath.IsAbs(common) {
-		common = filepath.Join(linked, common)
+		common = linked + "/" + common
 	}
 	if !samePath(common, s.storePath) {
 		return "", notOwned
@@ -1192,9 +1216,9 @@ func (s *Store) linkedGitDir(canonWorktree string) (string, error) {
 	if err != nil {
 		return "", notOwned
 	}
-	back := strings.TrimSpace(string(backRaw))
+	back := strings.TrimRight(string(backRaw), "\r\n")
 	if !filepath.IsAbs(back) {
-		back = filepath.Join(linked, back)
+		back = linked + "/" + back
 	}
 	if !samePath(back, gitFile) {
 		return "", notOwned
