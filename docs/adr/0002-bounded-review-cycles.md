@@ -23,9 +23,13 @@ The MVP must support:
 
 - Maximum implementation attempts per task.
 - Maximum review cycles per task.
-- Maximum task execution duration.
-- Maximum workflow execution duration.
+- Maximum active task execution duration.
+- Maximum active workflow execution duration.
+- Individual subprocess deadlines.
 - Available usage budget where measurable.
+
+Exclude intentional pauses, including quota pauses, from active budgets.
+A pending pause leaves the deadline of an in-flight subprocess in force.
 
 Review findings must distinguish blocking defects from
 non-blocking improvements.

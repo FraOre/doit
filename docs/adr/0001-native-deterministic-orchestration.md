@@ -222,6 +222,11 @@ Agent adapters isolate provider-specific behavior.
 The project must maintain compatibility tests for supported
 CLI versions.
 
+The experimental versions are a compatibility baseline. An unverified
+version produces a warning. A missing required capability prevents launch,
+and incompatible mandatory protocol behavior prevents the next handoff.
+Keep compatibility checks within the two adapters.
+
 Native agent session persistence is a core capability.
 
 External agent frameworks are not required for the MVP.

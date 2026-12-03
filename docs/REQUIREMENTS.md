@@ -38,6 +38,8 @@ The application must accept a structured development plan containing:
 The exact plan format must be versioned and documented.
 
 The application must validate the plan before execution.
+Approval binds the exact plan, execution configuration and source base
+commit as described in the [CLI specification](CLI_SPECIFICATION.md#approval-inputs).
 
 Invalid dependencies, missing task identifiers, and circular
 dependencies must be detected before starting any AI agent.
@@ -56,6 +58,10 @@ The application must support existing user authentication
 and subscription-based access.
 
 The application must not require direct AI API integration.
+
+The versions observed in ADR 0001 provide a compatibility baseline. Warn
+on unverified versions, check required capabilities before paid execution
+where practical, and stop on incompatible required protocol behavior.
 
 ### 4.1 Technical Lead
 
@@ -143,9 +149,14 @@ The following limits must be configurable:
 
 - Maximum review cycles per task.
 - Maximum development attempts per task.
-- Maximum execution time per task.
-- Maximum total workflow execution time.
+- Maximum active execution time per task.
+- Maximum active execution time per workflow.
+- Agent and verification subprocess timeouts.
 - Available agent usage budget, where measurable.
+
+Intentional pauses, including provider quota pauses, consume no active
+execution budget. Pending pause requests leave in-flight subprocess
+deadlines in force.
 
 When a task exceeds its limits, the application must:
 
@@ -158,6 +169,10 @@ When a task exceeds its limits, the application must:
 Optional improvements must not cause endless review cycles.
 
 Advanced semantic convergence detection is outside the MVP.
+
+A provider quota or authentication pause is resumable within the original
+run limits. A permanent run limit ends or holds execution as specified in
+the [execution contract](IMPLEMENTATION_PLAN.md#execution-contract).
 
 ## 8. Verification
 
@@ -233,8 +248,9 @@ when the provider does not expose sufficient information.
 
 ## 11. Repository Safety
 
-Development should take place in an isolated Git worktree
-when configured.
+Development takes place in isolated Git worktrees in a private per-run
+repository. Approved tasks advance a private checkpoint. The owner chooses
+when to import it into the source repository.
 
 Existing user changes must not be overwritten.
 
@@ -294,7 +310,8 @@ The application must provide an execution report containing:
 - Verification results.
 - Technical decisions.
 - Agent usage statistics.
-- Total execution duration.
+- Active execution time and total elapsed wall-clock time, with incomplete
+  active measurements identified after an interruption.
 
 Reports must be available without additional AI inference.
 

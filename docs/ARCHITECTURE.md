@@ -174,6 +174,9 @@ The initial adapters are Codex and OpenCode.
 
 The shared adapter contract should be derived from actual
 implementation requirements rather than speculative interfaces.
+Use ADR 0001's versions as a compatibility baseline and keep capability
+preflight and runtime protocol validation in the adapters. See the
+[agent protocol](AGENT_PROTOCOL.md#compatibility-checks).
 
 ### 4.7 Process Runner
 
@@ -196,15 +199,19 @@ shell commands.
 Shell execution must be explicit and limited to trusted,
 user-approved configuration.
 
-Process cancellation must account for child processes and
-platform-specific process group behavior.
+Use Go's standard subprocess primitives for execution, cancellation, waiting
+and bounded I/O. Use additional platform-specific process group handling
+where required to account for child processes safely.
 
 Only one coding agent may be active at a time in the MVP.
 
 The next agent must not start until the previous agent has
 finished and its managed process lifecycle has been resolved.
+Uncertain cleanup holds the workflow and prevents further agent execution.
 
 Unrelated user processes must never be terminated.
+
+[Go subprocess package](https://pkg.go.dev/os/exec)
 
 ### 4.8 Verification Runner
 
@@ -234,8 +241,8 @@ be treated as trusted only within the approved workspace policy.
 
 ### 4.9 Workspace Management
 
-Git worktrees are the preferred initial workspace isolation
-mechanism.
+Use task worktrees inside a private per-run Git repository. The owner
+chooses when to import its approved checkpoints.
 
 Workspace management is responsible for:
 
@@ -460,9 +467,14 @@ Instead, it uses explicit execution limits:
 
 - Maximum implementation attempts.
 - Maximum review cycles.
-- Maximum task duration.
-- Maximum workflow duration.
+- Maximum active task duration.
+- Maximum active workflow duration.
+- Individual subprocess deadlines.
 - Available usage budget.
+
+Durable active time excludes intentional pauses, including provider quota
+pauses. Individual subprocess deadlines remain in force while a pause
+request is pending. Report active and elapsed time separately.
 
 All correction attempts must count toward their applicable
 limits.
@@ -563,7 +575,10 @@ Testing should include:
 - Crash recovery tests.
 - End-to-end simulated workflows.
 
-Real-agent tests must be opt-in.
+Real-agent tests must be opt-in. The first supervised experiment uses a
+disposable repository and fixed invocation budget once the single-task loop
+and native adapters are available. General unattended native execution
+requires the workspace and recovery safety gates.
 
 ## 13. Future Extensions
 
