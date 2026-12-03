@@ -1,0 +1,351 @@
+# Functional Requirements
+
+## 1. Purpose
+
+doit is a local-first CLI application that automates the execution
+of an approved software development plan using existing AI coding
+agents.
+
+Its main objective is to reduce manual coordination and expensive
+AI model usage while maintaining software quality and human control.
+
+## 2. User Workflow
+
+The expected workflow is:
+
+1. The user discusses and defines project requirements.
+2. An advanced AI model produces a detailed development plan.
+3. The user reviews and approves the plan.
+4. The user starts doit from the target repository.
+5. doit autonomously executes the development plan.
+6. The user monitors progress or returns later to inspect results.
+
+Requirements analysis and initial architectural planning are
+outside the initial scope of doit.
+
+## 3. Development Plan
+
+The application must accept a structured development plan containing:
+
+- Project objectives.
+- Development tasks with unique identifiers.
+- Task descriptions.
+- Task dependencies.
+- Acceptance criteria.
+- Relevant technical constraints.
+- Required verification commands.
+
+The exact plan format must be versioned and documented.
+
+The application must validate the plan before execution.
+
+Invalid dependencies, missing task identifiers, and circular
+dependencies must be detected before starting any AI agent.
+
+## 4. Agent Integration
+
+The initial supported coding agents are:
+
+- Codex CLI.
+- OpenCode CLI.
+
+Each agent must have a configurable executable, model,
+reasoning level where supported, arguments, and environment.
+
+The application must support existing user authentication
+and subscription-based access.
+
+The application must not require direct AI API integration.
+
+### 4.1 Technical Lead
+
+The technical lead is responsible for:
+
+- Technical decisions within the approved plan.
+- Clarifying implementation requirements when necessary.
+- Reviewing implementation changes.
+- Identifying blocking defects.
+- Approving completed tasks.
+
+### 4.2 Developer
+
+The developer is responsible for:
+
+- Implementing approved tasks.
+- Writing and executing tests.
+- Debugging implementation issues.
+- Addressing review findings.
+- Reporting implementation results.
+
+### 4.3 Session Persistence
+
+Native agent session identifiers must be captured and persisted.
+
+Existing sessions must be resumed whenever appropriate.
+
+The technical lead must not remain running while the developer
+is working, and vice versa.
+
+Only one agent may execute at a time in the MVP.
+
+## 5. Task Execution
+
+A task becomes eligible when all its dependencies are approved.
+
+The default execution lifecycle is:
+
+1. Select the next eligible task.
+2. Provide implementation instructions to the developer.
+3. Wait for the developer to finish and exit.
+4. Execute configured verification commands.
+5. Request technical review.
+6. Process the structured review verdict.
+7. Approve the task or request corrections.
+8. Persist the workflow state.
+9. Continue with the next eligible task.
+
+Tasks with sufficient implementation instructions should not
+require an additional planning invocation before development.
+
+The technical lead should only be invoked when its involvement
+provides meaningful value.
+
+## 6. Review
+
+Review results must use a machine-readable format.
+
+The initial supported verdicts are:
+
+- approved
+- changes_requested
+- blocked
+
+Review findings must distinguish blocking defects from optional
+improvements.
+
+Only blocking defects may require another correction cycle.
+
+The review must focus on the approved acceptance criteria and
+technical constraints.
+
+The orchestrator must not interpret natural-language responses
+to determine workflow transitions.
+
+An invalid or incomplete review response must never be treated
+as an approval.
+
+## 7. Bounded Execution
+
+The application must prevent unbounded development and review
+cycles.
+
+The following limits must be configurable:
+
+- Maximum review cycles per task.
+- Maximum development attempts per task.
+- Maximum execution time per task.
+- Maximum total workflow execution time.
+- Available agent usage budget, where measurable.
+
+When a task exceeds its limits, the application must:
+
+1. Preserve its execution state.
+2. Record the reason for suspension.
+3. Mark the task as blocked.
+4. Prevent dependent tasks from starting.
+5. Continue independent tasks when safe.
+
+Optional improvements must not cause endless review cycles.
+
+Advanced semantic convergence detection is outside the MVP.
+
+## 8. Verification
+
+The application must support deterministic verification commands
+defined in the approved development plan.
+
+Examples include:
+
+- Unit tests.
+- Integration tests.
+- Compilation.
+- Static analysis.
+- Linting.
+- Type checking.
+
+A failed verification command must not be ignored.
+
+Ordinary implementation and test failures should be returned
+directly to the developer without unnecessarily invoking the
+technical lead.
+
+Successful verification alone does not replace code review.
+
+## 9. State Persistence and Recovery
+
+The application must persist:
+
+- Workflow identifier.
+- Approved plan reference.
+- Task states.
+- Agent session identifiers.
+- Review results.
+- Execution attempts.
+- Verification results.
+- Usage statistics where available.
+- Errors and blocking conditions.
+
+State must survive application termination.
+
+Interrupted workflows must be resumable without restarting
+already approved tasks.
+
+Recovery must account for potentially incomplete filesystem
+changes and interrupted agent operations.
+
+State updates must be atomic.
+
+Concurrent execution of the same workflow must be prevented.
+
+## 10. Usage Management
+
+The application must collect agent usage statistics when available.
+
+Cumulative usage counters must not be incorrectly interpreted
+as per-invocation consumption.
+
+The application should expose:
+
+- Agent invocation counts.
+- Input and output tokens.
+- Cached input tokens.
+- Execution duration.
+- Reported quota usage.
+- Reported reset timestamps.
+
+When an agent reaches its usage limit, the application must
+preserve the workflow state and suspend affected execution.
+
+Quota observations may be delayed or incomplete.
+
+The application must not claim exact cost or quota predictions
+when the provider does not expose sufficient information.
+
+## 11. Repository Safety
+
+Development should take place in an isolated Git worktree
+when configured.
+
+Existing user changes must not be overwritten.
+
+The technical lead should use read-only filesystem access
+where supported.
+
+The developer must have the permissions required to implement
+the approved task.
+
+Automatic pushes, merges, and deployments must be disabled
+by default.
+
+Changes belonging to blocked tasks must not contaminate the
+execution of independent tasks.
+
+The application must not bypass agent security restrictions.
+
+## 12. Human Intervention
+
+The application should operate autonomously within the approved
+development plan.
+
+Human intervention is required when:
+
+- A material requirement change is necessary.
+- An architectural constraint must be changed.
+- A security-sensitive decision exceeds granted permissions.
+- A blocking problem cannot be resolved within configured limits.
+
+A blocked task should not unnecessarily stop the entire
+development workflow.
+
+## 13. CLI
+
+The initial CLI should provide:
+
+- init: initialize project configuration.
+- validate: validate configuration and development plan.
+- start: start a workflow.
+- status: display workflow progress.
+- logs: inspect execution logs.
+- pause: request a controlled pause.
+- resume: resume an interrupted or paused workflow.
+- stop: stop workflow execution.
+- report: generate an execution report.
+
+The precise CLI syntax will be defined separately.
+
+## 14. Reporting
+
+The application must provide an execution report containing:
+
+- Completed tasks.
+- Pending tasks.
+- Blocked tasks and their causes.
+- Review outcomes.
+- Verification results.
+- Technical decisions.
+- Agent usage statistics.
+- Total execution duration.
+
+Reports must be available without additional AI inference.
+
+## 15. Non-functional Requirements
+
+- Implemented in Go.
+- CLI-first.
+- Local-first.
+- Deterministic orchestration.
+- Minimal external dependencies.
+- No mandatory external database.
+- No mandatory background service.
+- Configurable agent integrations.
+- Structured logging.
+- Automated testing without paid AI inference.
+- macOS and Linux support as initial platform targets.
+
+## 16. MVP Non-goals
+
+The initial release will not include:
+
+- Advanced semantic convergence detection.
+- AI-powered orchestration.
+- Parallel agent execution.
+- Web dashboards.
+- Distributed execution.
+- Cloud-hosted workflow management.
+- Automatic product requirements generation.
+- Automatic deployment.
+- Support for every available coding agent.
+
+These capabilities may be evaluated after the core workflow
+has been validated on real software development projects.
+
+## 17. MVP Success Criteria
+
+The MVP is successful when a user can provide an approved
+multi-task development plan, start a workflow, leave the
+computer unattended, and later inspect meaningful development
+progress.
+
+The workflow must demonstrate:
+
+- Autonomous implementation and review.
+- Native session continuity.
+- Bounded correction cycles.
+- Successful deterministic verification.
+- Recovery after interruption.
+- Safe handling of blocked tasks.
+- Reasonable usage of expensive AI models.
+- No continuously running supervising AI agent.
+
+Actual productivity and token savings must be measured through
+real-world benchmarks.

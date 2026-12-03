@@ -32,3 +32,25 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# JetBrains IDE
+.idea/
+*.iml
+
+# doit local runtime files
+/.doit/
+/doit.local.json
+/doit.local.toml
+
+# Local build artifacts
+/bin/
+/dist/
+/coverage.out
+
+# Local credentials
+.env
+.env.*
+!.env.example
+
+# macOS
+.DS_Store
