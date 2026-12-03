@@ -135,6 +135,10 @@ Independent tasks may continue when safe.
 
 Initial platform targets are macOS and Linux.
 
+Container runs need an init process (for example `docker run --init`)
+so orphaned test helpers are reaped. Without one, process-group tests
+can fail while the runner's cleanup guarantees still hold.
+
 ## Documentation
 
 - [Functional Requirements](docs/REQUIREMENTS.md)

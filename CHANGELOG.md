@@ -16,3 +16,4 @@ The project intends to follow Semantic Versioning.
 - Architecture decisions for bounded review cycles.
 - Bootstrap CLI with stable `help` and `version` output.
 - Credential-free CI for formatting, vet, tests and build.
+- Internal single-process runner with group cleanup evidence.
