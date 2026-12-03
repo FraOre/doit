@@ -14,3 +14,5 @@ The project intends to follow Semantic Versioning.
 - Engineering guidelines for coding agents.
 - Architecture decisions for native CLI orchestration.
 - Architecture decisions for bounded review cycles.
+- Bootstrap CLI with stable `help` and `version` output.
+- Credential-free CI for formatting, vet, tests and build.

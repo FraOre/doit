@@ -67,10 +67,20 @@ the orchestrator.
 doit uses existing agent authentication and does not require
 direct integration with AI provider APIs.
 
+## Available CLI
+
+The bootstrap CLI is implemented with stable help and version output:
+
+    doit help
+    doit version
+
+Credential-free CI runs formatting, vet, tests and build on Linux and
+macOS.
+
 ## Planned CLI
 
 The following commands describe the intended user interface.
-They are not implemented yet.
+They are not implemented yet (except `help` and `version` above).
 
     doit init
     doit validate
