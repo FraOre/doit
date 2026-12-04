@@ -46,6 +46,7 @@ func runGateSuite(ctx context.Context, a *runGateArgs) (*runGateOut, error) {
 		if snap.Tasks[i].ID == a.taskID {
 			snap.Tasks[i].Candidate = a.candidate
 			snap.Tasks[i].State = state.TaskVerifying
+			snap.Tasks[i].WaitReason = ""
 		}
 	}
 	a.clocks.applyActive(&snap, a.taskID)

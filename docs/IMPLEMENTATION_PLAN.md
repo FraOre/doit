@@ -64,6 +64,9 @@ confirmed cleanup, the controller directly runs the entire ordered quality
 gate suite for each new candidate with no LLM invocation active.
 Stop at the first failed gate. If no configured limits
 allow a path to completion, block before buying an additional turn.
+Concurrent developer admission leaves capacity for the first review of
+earlier unfinished tasks in acceptance order. These prospective claims do
+not spend paid invocations. Reevaluate them when an earlier task settles.
 
 Start with the configured economical developer. The default of three
 development attempts allows one initial implementation and two ordinary
@@ -247,6 +250,12 @@ process has settled and the approved ref and task isolation still hold.
   sequence order. A completed durable operation transitions once. A pending
   ref update with matching parent, candidate and valid recorded proof can
   be finished, or finalized if the ref already equals the candidate.
+  Update the task's checkpoint in the same snapshot that first references
+  the seal or integration result. A durable final ref-transaction
+  acknowledgement with confirmed cleanup can supply a missing publication
+  result after checking its exact bindings and the private Git evidence.
+  Recovery verifies packed candidate evidence against the pack and index
+  checksums without spawning Git under the execution fence.
   A third ref value, missing candidate or damaged checkpoint pauses.
   Workspace creation can be reconciled only when owned paths and Git
   metadata match the recorded intent. Unknown managed process execution

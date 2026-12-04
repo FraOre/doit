@@ -565,7 +565,7 @@ func (w *Writer) ReconcileOperation(seq uint64, detail string) error {
 	}
 	next := cloneSnapshot(w.snap)
 	next.Revision++
-	next.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	next.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	next.operation(seq).Cleanup = CleanupConfirmed
 	next.operation(seq).CleanupDetail = detail
 	if err := validateSnapshot(next); err != nil {
@@ -1071,7 +1071,10 @@ func (w *Writer) Save(next Snapshot) error {
 	if w.snapUncertain || w.resUncertain {
 		return fmt.Errorf("state: writer has unresolved durability uncertainty, reconcile first: %w", ErrMaybeVisible)
 	}
-	next.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	next.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	// Operation results may settle out of order when developer work overlaps.
+	// Keep the durable index canonical independently of completion order.
+	slices.Sort(next.ResultRefs)
 	newOp := addedOperation(w.snap, next)
 	var seqPrev *Operation
 	if newOp == nil {
@@ -1103,6 +1106,9 @@ func (w *Writer) Save(next Snapshot) error {
 	}
 	if next.CreatedAt != w.snap.CreatedAt {
 		return fmt.Errorf("state: snapshot created_at is immutable")
+	}
+	if w.snap.StartedAt != "" && next.StartedAt != w.snap.StartedAt {
+		return fmt.Errorf("state: snapshot started_at is immutable once set")
 	}
 	if !snapApprovalEqual(next.Approval, w.snap.Approval) {
 		return fmt.Errorf("state: approval inputs are immutable")

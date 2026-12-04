@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/FraOre/doit/internal/process"
@@ -43,6 +44,9 @@ func (p *planExecution) prepareWorkspace(id string, task *scheduledTask) (bool, 
 	cur.WorkspacePath, cur.WorktreeGeneration, cur.WorktreeParent, cur.TaskParent = path, generation, parent, parent
 	if cur.State == state.TaskPending {
 		cur.State = state.TaskImplementing
+		cur.RememberedParent = parent
+		cur.WaitReason = ""
+		cur.ActivatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	}
 	return true, p.save(snap)
 }
@@ -118,14 +122,6 @@ func (p *planExecution) accept(id string, task *scheduledTask) error {
 		return p.correct(id, out.diagnostics, 0)
 	}
 	snap = p.w.Snapshot()
-	cur := taskSnapshot(&snap, id)
-	cur.TaskParent, cur.Candidate, cur.Attempt = out.taskParent, out.candidate, out.attempt
-	cur.GateOpSeqs, cur.ReviewOpSeq, cur.HandoffResultSeq, cur.GateFailure = nil, 0, 0, ""
-	cur.State = state.TaskVerifying
-	if err := p.save(snap); err != nil {
-		task.clock.stopTask()
-		return err
-	}
 	task.handoff = Handoff{}
 	if out.taskParent != snap.ApprovedTip {
 		if ok, err := p.integrate(id, task, snap.ApprovedTip); err != nil || !ok {
@@ -134,6 +130,13 @@ func (p *planExecution) accept(id string, task *scheduledTask) error {
 		}
 	}
 	task.clock.stopTask()
+	if len(p.running) > 0 {
+		snap = p.w.Snapshot()
+		taskSnapshot(&snap, id).WaitReason = "gate_barrier"
+		if err := p.save(snap); err != nil {
+			return err
+		}
+	}
 	p.drain()
 	if err := p.collect(); err != nil {
 		return err
@@ -146,7 +149,7 @@ func (p *planExecution) accept(id string, task *scheduledTask) error {
 	}
 	task.clock.startTask()
 	snap = p.w.Snapshot()
-	cur = taskSnapshot(&snap, id)
+	cur := taskSnapshot(&snap, id)
 	candidate, parent, attempt := cur.Candidate, cur.TaskParent, cur.Attempt
 	gates, err := runGateSuite(p.ctx, &runGateArgs{
 		w: p.w, store: p.store, runner: process.New(), task: task.task, taskID: id,
@@ -188,19 +191,11 @@ func (p *planExecution) integrate(id string, task *scheduledTask, tip string) (b
 	// Source identity remains in the previous seal result and attempt ref.
 	// An intended integration binds the new parent and fresh destination ref.
 	attempt := fmt.Sprintf("i%d", snap.OpSeqHighWater+1)
-	var candidate string
 	ok, err := p.gitStep(task.clock, id, tip, "", attempt, "integrate candidate", func(ctx context.Context) (string, error) {
-		var err error
-		candidate, _, err = p.store.Integrate(ctx, id, cur.Attempt, attempt, cur.TaskParent, cur.Candidate, tip, task.task.CommitMessage, p.env)
+		candidate, _, err := p.store.Integrate(ctx, id, cur.Attempt, attempt, cur.TaskParent, cur.Candidate, tip, task.task.CommitMessage, p.env)
 		return candidate, err
 	})
-	if err != nil || !ok {
-		return false, err
-	}
-	snap = p.w.Snapshot()
-	cur = taskSnapshot(&snap, id)
-	cur.Attempt, cur.TaskParent, cur.Candidate = attempt, tip, candidate
-	return true, p.save(snap)
+	return ok, err
 }
 
 func (p *planExecution) review(id string, task *scheduledTask, candidate, parent, attempt string, gates []uint64) error {
@@ -313,6 +308,7 @@ func (p *planExecution) correct(id, detail string, handoffSeq uint64) error {
 	snap := p.w.Snapshot()
 	cur := taskSnapshot(&snap, id)
 	cur.State, cur.Attempt = state.TaskCorrecting, ""
+	cur.WaitReason = ""
 	cur.GateOpSeqs, cur.ReviewOpSeq = nil, 0
 	if handoffSeq != 0 {
 		cur.HandoffResultSeq = handoffSeq
@@ -354,6 +350,7 @@ func (p *planExecution) block(id, reason string) error {
 	snap := p.w.Snapshot()
 	cur := taskSnapshot(&snap, id)
 	cur.State, cur.BlockReason = state.TaskBlocked, boundedText(nonEmptyOr(reason, "task blocked"), 4096)
+	cur.WaitReason = ""
 	return p.save(snap)
 }
 
@@ -373,7 +370,11 @@ func (p *planExecution) blockUnfinished(reason string) error {
 		}
 		detail := reason
 		if dep := blockedDependency(&snap, p.tasks[id].task); dep != "" {
-			detail = "dependency_blocked: " + dep
+			cur.WaitReason = "dependency_blocked: " + dep
+			if err := p.save(snap); err != nil {
+				return err
+			}
+			continue
 		}
 		if err := p.block(id, detail); err != nil {
 			return err
@@ -409,6 +410,12 @@ func (p *planExecution) finish() error {
 			switch task.State {
 			case state.TaskBlocked:
 				snap.RunStatus = state.RunCompletedWithBlocked
+			case state.TaskPending:
+				if strings.HasPrefix(task.WaitReason, "dependency_blocked: ") {
+					snap.RunStatus = state.RunCompletedWithBlocked
+					continue
+				}
+				return fmt.Errorf("controller: task %s is pending without a dependency explanation at terminal exit", task.ID)
 			case state.TaskApproved:
 			default:
 				return fmt.Errorf("controller: task %s is %s at terminal exit", task.ID, task.State)

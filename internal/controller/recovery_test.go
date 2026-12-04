@@ -2,6 +2,9 @@ package controller
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -90,15 +93,132 @@ func TestReconcilePlanConcurrentOperations(t *testing.T) {
 	}
 }
 
+func TestReconcilePlanCandidateBoundaries(t *testing.T) {
+	for _, integration := range []bool{false, true} {
+		phase := "seal"
+		if integration {
+			phase = "integration"
+		}
+		for _, boundary := range []string{"result only", "referenced result", "cleared intent"} {
+			t.Run(phase+"/"+boundary, func(t *testing.T) {
+				f, res, _, _ := planFixture(t, []planTestTask{{id: "alpha"}, {id: "beta"}}, 2, nil)
+				w, err := state.CreateRunFromValidation(f.stateDir, res)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer w.Close()
+				runDir := state.RunDir(res.StateRoot, w.RunID())
+				store, err := workspace.InitStore(t.Context(), res, runDir, f.parentEnv)
+				if err != nil {
+					t.Fatal(err)
+				}
+				seal := func(id string) string {
+					t.Helper()
+					path, err := store.PrepareDevAt(t.Context(), id, "", f.head, f.parentEnv)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(path, id+".txt"), []byte(id), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					commit, _, err := store.SealAt(t.Context(), id, "", f.head, "a1", "feat: "+id, f.parentEnv)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return commit
+				}
+				sealed := seal("beta")
+				parent, candidate, attempt, detail := f.head, sealed, "a1", "sealed"
+				alpha := state.TaskState{ID: "alpha", State: state.TaskPending}
+				before := state.TaskState{ID: "beta", State: state.TaskImplementing, TaskParent: f.head}
+				if integration {
+					parent = seal("alpha")
+					if _, err := store.Publish(t.Context(), "alpha", "a1", f.head, parent, f.head, f.parentEnv); err != nil {
+						t.Fatal(err)
+					}
+					alpha.State, alpha.TaskParent, alpha.Candidate = state.TaskApproved, f.head, parent
+					attempt, detail = "i1", "integrate candidate"
+					candidate, _, err = store.Integrate(t.Context(), "beta", "a1", attempt, f.head, sealed, parent, "feat: beta", f.parentEnv)
+					if err != nil {
+						t.Fatal(err)
+					}
+					before.State, before.Candidate, before.Attempt = state.TaskVerifying, sealed, "a1"
+				}
+				snap := w.Snapshot()
+				snap.RunStatus, snap.ApprovedTip = state.RunRunning, parent
+				snap.Tasks = []state.TaskState{alpha, before}
+				snap.CurrentOperation = &state.Operation{
+					Seq: 1, Kind: state.OpGit, TaskID: "beta", State: state.OpIntended, TaskParent: parent, Attempt: attempt,
+				}
+				saveRecoveryFixture(t, w, snap)
+				injected := errors.New("interrupted snapshot write")
+				writes := 0
+				if boundary != "cleared intent" {
+					w.Hooks.Rename = func(from, to string) error {
+						if to == state.SnapshotPath(res.StateRoot, w.RunID()) {
+							writes++
+							if boundary == "result only" || writes == 2 {
+								return injected
+							}
+						}
+						return os.Rename(from, to)
+					}
+				}
+				clock := newActiveClocks(0, 0)
+				clock.plan = &planExecution{tasks: map[string]*scheduledTask{
+					"alpha": {clock: newActiveClocks(0, 0)}, "beta": {clock: clock},
+				}}
+				err = completeGitIntent(w, 1, "beta", parent, candidate, detail, 0, true, clock)
+				if boundary == "cleared intent" {
+					if err != nil {
+						t.Fatal(err)
+					}
+				} else if !errors.Is(err, injected) {
+					t.Fatalf("snapshot interruption: %v", err)
+				}
+				if boundary != "result only" {
+					durable := w.Snapshot()
+					if !durable.ReferencesResult(1) || durable.Tasks[1].Candidate != candidate {
+						t.Fatalf("durable result lacks its candidate transition: %+v", durable)
+					}
+				}
+				runID := w.RunID()
+				if err := w.Close(); err != nil {
+					t.Fatal(err)
+				}
+				for pass := 0; pass < 2; pass++ {
+					got, err := ReconcilePlan(f.stateDir, runID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					task := got.Tasks[1]
+					if got.RunStatus != state.RunPaused || got.CurrentOperation != nil || len(got.ResultRefs) != 1 ||
+						got.Tasks[0].State != alpha.State || got.Tasks[0].Candidate != alpha.Candidate ||
+						task.State != state.TaskVerifying || task.TaskParent != parent || task.Candidate != candidate || task.Attempt != attempt {
+						t.Fatalf("recovery pass %d lost the transition: %+v", pass, got)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestReconcilePlanPublication(t *testing.T) {
 	for _, step := range []struct {
-		name, tip        string
-		result, approved bool
+		name, tip, damage                         string
+		result, child, noChange, packed, approved bool
 	}{
-		{"old ref without receipt", "old", false, false},
-		{"new ref without receipt", "new", false, false},
-		{"new ref with receipt", "new", true, true},
-		{"foreign ref with receipt", "foreign", true, false},
+		{name: "old ref without receipt", tip: "old"},
+		{name: "new ref without receipt", tip: "new"},
+		{name: "new ref with receipt", tip: "new", result: true, approved: true},
+		{name: "foreign ref with receipt", tip: "foreign", result: true},
+		{name: "committed child before publish result", tip: "new", child: true, approved: true},
+		{name: "settled no-change transaction", tip: "new", child: true, noChange: true, packed: true, approved: true},
+		{name: "committed child with valid packed candidate", tip: "new", child: true, packed: true, approved: true},
+		{name: "committed child with corrupted packed candidate", tip: "new", child: true, packed: true, damage: "packed"},
+		{name: "committed child with foreign ref", tip: "foreign", child: true},
+		{name: "committed child with absent anchor", tip: "new", child: true, damage: "anchor"},
+		{name: "committed child with absent commit object", tip: "new", child: true, damage: "commit"},
 	} {
 		t.Run(step.name, func(t *testing.T) {
 			f, res, _, _ := planFixture(t, []planTestTask{{id: "alpha"}}, 1, nil)
@@ -116,8 +236,10 @@ func TestReconcilePlanPublication(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := writeFileAction("approved.txt", "approved\n")(DeveloperRequest{WorkDir: path}); err != nil {
-				t.Fatal(err)
+			if !step.noChange {
+				if err := writeFileAction("approved.txt", "approved\n")(DeveloperRequest{WorkDir: path}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			candidate, _, err := store.SealAt(t.Context(), "alpha", "", f.head, "a1", "feat: alpha", f.parentEnv)
 			if err != nil {
@@ -170,7 +292,19 @@ func TestReconcilePlanPublication(t *testing.T) {
 				GateOpSeqs: []uint64{1}, Attempt: "a1", InFlightAllowanceMs: 1000,
 			}
 			saveRecoveryFixture(t, w, snap)
-			if step.tip != "old" {
+			if step.child {
+				clock := newActiveClocks(0, 0)
+				ctx, cancel, git := clock.gitContext(t.Context(), w, approvalLimits(snap))
+				_, err := store.Publish(ctx, "alpha", "a1", f.head, candidate, f.head, f.parentEnv)
+				cancel()
+				if err != nil || git.err != nil {
+					t.Fatalf("managed publication: %v, %v", err, git.err)
+				}
+				children := w.Snapshot().CurrentOperation.GitProcesses
+				if len(children) == 0 || !children[len(children)-1].RefTransactionCommitted {
+					t.Fatalf("publish child acknowledgement not durable: %+v", children)
+				}
+			} else if step.tip != "old" {
 				if _, err := store.Publish(t.Context(), "alpha", "a1", f.head, candidate, f.head, f.parentEnv); err != nil {
 					t.Fatal(err)
 				}
@@ -188,21 +322,93 @@ func TestReconcilePlanPublication(t *testing.T) {
 					"commit-tree", "HEAD^{tree}", "-p", f.head, "-m", "foreign"))
 				testGit(t, path, "update-ref", workspace.ApprovedRef, foreign)
 			}
+			if step.packed {
+				testGit(t, path, "repack", "-ad")
+				object := filepath.Join(runDir, "git", "objects", candidate[:2], candidate[2:])
+				if _, err := os.Stat(object); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("expected the candidate to be packed: %v", err)
+				}
+			}
+			switch step.damage {
+			case "anchor":
+				testGit(t, path, "update-ref", "-d", workspace.CandidateRef("alpha", "a1"))
+			case "commit":
+				if err := os.Remove(filepath.Join(runDir, "git", "objects", candidate[:2], candidate[2:])); err != nil {
+					t.Fatal(err)
+				}
+			case "packed":
+				corruptPackedCandidate(t, runDir, path, candidate)
+			}
 			runID := w.RunID()
 			if err := w.Close(); err != nil {
 				t.Fatal(err)
 			}
-			got, err := ReconcilePlan(f.stateDir, runID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if step.approved {
-				if got.ApprovedTip != candidate || got.Tasks[0].State != state.TaskApproved || !got.ReferencesResult(4) || got.HasUnresolvedExecution() {
-					t.Fatalf("did not recover exact publication: %+v", got)
+			for i := 0; i < 2; i++ {
+				got, err := ReconcilePlan(f.stateDir, runID)
+				if err != nil {
+					t.Fatal(err)
 				}
-			} else if got.ApprovedTip != f.head || got.Tasks[0].State == state.TaskApproved || !got.HasUnresolvedExecution() {
-				t.Fatalf("guessed a publication outcome: %+v", got)
+				if got.RunStatus != state.RunPaused || got.Reservations.ReviewerInvocations != 1 {
+					t.Fatalf("recovery changed run admission or reservations: %+v", got)
+				}
+				if step.approved {
+					if got.ApprovedTip != candidate || got.Tasks[0].State != state.TaskApproved || !got.ReferencesResult(4) || got.HasUnresolvedExecution() {
+						t.Fatalf("did not recover exact publication: %+v", got)
+					}
+				} else if got.ApprovedTip != f.head || got.Tasks[0].State == state.TaskApproved || !got.HasUnresolvedExecution() {
+					t.Fatalf("guessed a publication outcome: %+v", got)
+				}
+				if err := state.CheckLaunchAllowed(res.StateRoot); step.approved && err != nil ||
+					!step.approved && !errors.Is(err, state.ErrFenced) {
+					t.Fatalf("root launch fence after recovery pass %d: %v", i, err)
+				}
+				if step.damage == "packed" {
+					if op := got.CurrentOperation; op == nil || op.Seq != 4 || op.Kind != state.OpPublish || got.ReferencesResult(4) {
+						t.Fatalf("corrupted candidate changed the publication intent: %+v", got)
+					}
+					if _, err := state.LoadResult(res.StateRoot, runID, 4); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("corrupted candidate must leave the publication result absent: %v", err)
+					}
+				}
 			}
 		})
 	}
+}
+
+func corruptPackedCandidate(t *testing.T, runDir, checkout, candidate string) {
+	t.Helper()
+	indexes, err := filepath.Glob(filepath.Join(runDir, "git", "objects", "pack", "pack-*.idx"))
+	if err != nil || len(indexes) != 1 {
+		t.Fatalf("expected one pack index after repack, got %v: %v", indexes, err)
+	}
+	for _, line := range strings.Split(testGit(t, checkout, "verify-pack", "-v", indexes[0]), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 5 || fields[0] != candidate || fields[1] != "commit" {
+			continue
+		}
+		offset, err := strconv.ParseInt(fields[4], 10, 64)
+		if err != nil || offset < 12 {
+			t.Fatalf("invalid candidate offset in verify-pack output %q: %v", line, err)
+		}
+		packPath := strings.TrimSuffix(indexes[0], ".idx") + ".pack"
+		if err := os.Chmod(packPath, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		pack, err := os.OpenFile(packPath, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pack.Close()
+		var header [1]byte
+		if _, err := pack.ReadAt(header[:], offset); err != nil {
+			t.Fatal(err)
+		}
+		// Invalidate the object type while preserving the index and both trailers.
+		header[0] &^= 0x70
+		if _, err := pack.WriteAt(header[:], offset); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	t.Fatalf("commit %s missing from verify-pack output", candidate)
 }

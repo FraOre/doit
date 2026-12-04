@@ -271,6 +271,11 @@ func saveGitIntent(w *state.Writer, taskID, taskParent, candidate, attempt strin
 	nxt := w.Snapshot()
 	nxt.Revision++
 	nxt.CurrentOperation = op
+	if clocks != nil && clocks.plan != nil && attempt != "" && candidate == "" {
+		if task := taskSnapshot(&nxt, taskID); task != nil && task.WaitReason == "integration_lane" {
+			task.WaitReason = ""
+		}
+	}
 	if clocks != nil {
 		clocks.applyActive(&nxt, taskID)
 	}
@@ -292,7 +297,56 @@ func completeGitIntent(w *state.Writer, seq uint64, taskID, taskParent, candidat
 		Cleanup: cleanup, CleanupDetail: cleanupDetail,
 		TaskParent: taskParent, Candidate: candidate, Phase: "git",
 	}
-	return finishProcess(w, w.Snapshot(), res, clocks)
+	snap := w.Snapshot()
+	if clocks.plan != nil && passed && cleanup == state.CleanupConfirmed {
+		switch detail {
+		case "sealed":
+			res.Phase = "git:seal"
+		case "integrate candidate":
+			res.Phase = "git:integrate"
+		}
+		res.Attempt = snap.CurrentOperation.Attempt
+		applyCandidateResult(&snap, res)
+	}
+	return finishProcess(w, snap, res, clocks)
+}
+
+// applyCandidateResult installs the anchored candidate in the same revision
+// that references the Git result. A recovery pass can apply it again safely.
+func applyCandidateResult(snap *state.Snapshot, result state.Result) {
+	transition := candidateTransition(result)
+	if transition == "" {
+		return
+	}
+	task := taskSnapshot(snap, result.TaskID)
+	if task == nil {
+		return
+	}
+	if transition == "git:seal" {
+		task.GateOpSeqs, task.ReviewOpSeq, task.HandoffResultSeq, task.GateFailure = nil, 0, 0, ""
+	}
+	task.TaskParent, task.Candidate, task.Attempt = result.TaskParent, result.Candidate, result.Attempt
+	task.IntegratedCheckpoint = ""
+	if transition == "git:integrate" || result.TaskParent == snap.ApprovedTip {
+		task.IntegratedCheckpoint = result.Candidate
+	}
+	task.State = state.TaskVerifying
+	task.WaitReason = ""
+}
+
+func candidateTransition(result state.Result) string {
+	if result.Kind != state.OpGit || !result.Passed || result.Cleanup != state.CleanupConfirmed ||
+		result.TaskParent == "" || result.Attempt == "" || result.Candidate == "" {
+		return ""
+	}
+	switch {
+	case result.Phase == "git:seal" || (result.Phase == "git" && result.Detail == "sealed"):
+		return "git:seal"
+	case result.Phase == "git:integrate" || (result.Phase == "git" && result.Detail == "integrate candidate"):
+		return "git:integrate"
+	default:
+		return ""
+	}
 }
 
 // gitExecution keeps storage failures distinct from Git errors even when a
@@ -331,6 +385,8 @@ func (c *activeClocks) gitContext(ctx context.Context, w *state.Writer, lim vali
 			child.CleanupDetail = boundedText(result.CleanupDetail, 4096)
 			child.Exited, child.ExitCode = result.Exited, result.ExitCode
 			child.TimedOut, child.Cancelled, child.Signal = result.TimedOut, result.Cancelled, result.Signal
+			child.RefTransactionCommitted = op.Kind == state.OpPublish && command == "git update-ref" &&
+				workspace.RefTransactionCommitted(result, runErr)
 			snap.Revision++
 			c.applyActive(&snap, op.TaskID)
 			if err := w.Save(snap); err != nil {
@@ -506,6 +562,11 @@ func finishProcess(w *state.Writer, snap state.Snapshot, result state.Result, cl
 	op.CleanupDetail = result.CleanupDetail
 	op.SessionID = result.SessionID
 	snap.ResultRefs = append(snap.ResultRefs, result.Seq)
+	if clocks.plan != nil {
+		if task := taskSnapshot(&snap, result.TaskID); task != nil {
+			task.LastOperationSeq = max(task.LastOperationSeq, result.Seq)
+		}
+	}
 	clocks.applyActive(&snap, result.TaskID)
 	if result.Cleanup == state.CleanupUncertain {
 		markUncertain(&snap, op, result.DurationMs, clocks.plan != nil)

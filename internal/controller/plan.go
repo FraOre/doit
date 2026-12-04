@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,6 +27,7 @@ type PlanOutcome struct {
 	Usage                         map[string]state.RoleUsage
 	Invocations                   []InvocationRecord
 	RunActiveMs                   int64
+	ElapsedMs                     int64
 }
 
 type scheduledTask struct {
@@ -135,6 +137,7 @@ func RunPlan(ctx context.Context, opts StartOptions) (*PlanOutcome, error) {
 		snap.Tasks = append(snap.Tasks, state.TaskState{ID: task.ID, State: state.TaskPending, Implementer: "developer"})
 	}
 	snap.RunStatus = state.RunRunning
+	snap.StartedAt = p.clock.runStart.UTC().Format(time.RFC3339Nano)
 	if err := p.save(snap); err != nil {
 		return nil, err
 	}
@@ -173,6 +176,7 @@ func RunPlan(ctx context.Context, opts StartOptions) (*PlanOutcome, error) {
 		RunID: snap.RunID, RunStatus: snap.RunStatus, ApprovedTip: tip, StopReason: snap.StopReason, Tasks: snap.Tasks,
 		GateHistory: snap.GateHistory, ReviewHistory: snap.ReviewHistory, Reservations: snap.Reservations,
 		Usage: snap.Usage, Invocations: p.invocations, RunActiveMs: snap.RunActiveMs,
+		ElapsedMs: ProjectPlanStatus(snap, time.Now()).ElapsedMs,
 	}, nil
 }
 
@@ -344,10 +348,20 @@ func (p *planExecution) head() (string, error) {
 		}
 		blocker := blockedDependency(&snap, p.tasks[id].task)
 		if blocker != "" {
-			if err := p.block(id, "dependency_blocked: "+blocker); err != nil {
-				return "", err
+			reason := "dependency_blocked: " + blocker
+			if cur.WaitReason != reason {
+				cur.WaitReason = reason
+				if err := p.save(snap); err != nil {
+					return "", err
+				}
 			}
 			continue
+		}
+		if strings.HasPrefix(cur.WaitReason, "dependency_blocked: ") {
+			cur.WaitReason = ""
+			if err := p.save(snap); err != nil {
+				return "", err
+			}
 		}
 		return id, nil
 	}
@@ -356,8 +370,12 @@ func (p *planExecution) head() (string, error) {
 
 func blockedDependency(snap *state.Snapshot, task validate.Task) string {
 	for _, dep := range task.DependsOn {
-		if taskSnapshot(snap, dep).State == state.TaskBlocked {
+		dependency := taskSnapshot(snap, dep)
+		if dependency.State == state.TaskBlocked {
 			return dep
+		}
+		if strings.HasPrefix(dependency.WaitReason, "dependency_blocked: ") {
+			return strings.TrimPrefix(dependency.WaitReason, "dependency_blocked: ")
 		}
 	}
 	return ""
@@ -422,6 +440,14 @@ func (p *planExecution) launchDeveloper(id string, task *scheduledTask) error {
 	}
 	if reason := reviewCapacity(snap, p.limits, id, 1); reason != "" {
 		return p.block(id, reason)
+	}
+	if !p.reviewAdmissionAvailable(snap, id) {
+		cur := taskSnapshot(&snap, id)
+		if cur.WaitReason != "review_capacity" {
+			cur.WaitReason = "review_capacity"
+			return p.save(snap)
+		}
+		return nil
 	}
 	if reason := usageHold(snap.Usage[state.RoleReviewer], p.limits.ReviewerTokens); reason != "" {
 		p.hold = "reviewer " + reason

@@ -780,7 +780,9 @@ func settleImplementation(a *runImplArgs, invocation *implementationProcess, pre
 	if result.Passed {
 		out.record.Passed = true
 		if a.clocks.plan != nil {
-			taskSnapshot(&nxt, a.taskID).Attempt = fmt.Sprintf("a%d", seq)
+			task := taskSnapshot(&nxt, a.taskID)
+			task.Attempt = fmt.Sprintf("a%d", seq)
+			task.WaitReason = "integration_lane"
 		}
 	}
 	if err := finishProcess(w, nxt, result, a.clocks); err != nil {

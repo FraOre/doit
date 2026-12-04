@@ -419,19 +419,29 @@ func (s *Store) ApprovedTip(ctx context.Context, parentEnv []string) (string, er
 // CheckApprovedTip verifies the direct approved ref in the owned files-format
 // store, including when a budget has expired and Git cannot be spawned.
 func (s *Store) CheckApprovedTip(expected string) error {
+	if err := s.checkRecoveredRef(ApprovedRef, expected); err != nil {
+		return fmt.Errorf("%w: %w", ErrApprovedTipChanged, err)
+	}
+	return nil
+}
+
+func (s *Store) checkRecoveredRef(ref, expected string) error {
+	if err := checkCommitID(expected); err != nil {
+		return err
+	}
 	if err := s.checkStoreIdentity(); err != nil {
 		return err
 	}
-	path := filepath.Join(s.storePath, filepath.FromSlash(ApprovedRef))
+	path := filepath.Join(s.storePath, filepath.FromSlash(ref))
 	if err := s.preflightDestination(filepath.Dir(path)); err != nil {
 		return err
 	}
 	if _, err := os.Lstat(path + ".lock"); !os.IsNotExist(err) {
-		return fmt.Errorf("%w: approved ref lock is present or unreadable", ErrApprovedTipChanged)
+		return fmt.Errorf("ref %s lock is present or unreadable", ref)
 	}
-	found, err := checkLooseRef(s.storePath, ApprovedRef, expected)
+	found, err := checkLooseRef(s.storePath, ref, expected)
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrApprovedTipChanged, err)
+		return err
 	}
 	if found {
 		return nil
@@ -439,26 +449,26 @@ func (s *Store) CheckApprovedTip(expected string) error {
 	packed := filepath.Join(s.storePath, "packed-refs")
 	info, err := os.Lstat(packed)
 	if err != nil || !info.Mode().IsRegular() {
-		return fmt.Errorf("%w: approved ref is missing or unreadable", ErrApprovedTipChanged)
+		return fmt.Errorf("ref %s is missing or unreadable", ref)
 	}
 	file, err := os.Open(packed)
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrApprovedTipChanged, err)
+		return err
 	}
 	defer file.Close()
 	scan := bufio.NewScanner(file)
 	for scan.Scan() {
-		oid, ref, ok := strings.Cut(scan.Text(), " ")
-		if !ok || ref != ApprovedRef {
+		oid, name, ok := strings.Cut(scan.Text(), " ")
+		if !ok || name != ref {
 			continue
 		}
 		if found || oid != expected {
-			return fmt.Errorf("%w: packed approved ref differs from the expected tip", ErrApprovedTipChanged)
+			return fmt.Errorf("packed ref %s differs from the expected tip", ref)
 		}
 		found = true
 	}
 	if scan.Err() != nil || !found {
-		return fmt.Errorf("%w: packed approved ref is missing or unreadable", ErrApprovedTipChanged)
+		return fmt.Errorf("packed ref %s is missing or unreadable", ref)
 	}
 	return nil
 }
@@ -1083,6 +1093,15 @@ const (
 	txnPreparedOutput  = "start: ok\nprepare: ok\n"
 	txnCommittedOutput = txnPreparedOutput + "commit: ok\n"
 )
+
+// RefTransactionCommitted verifies the final Git acknowledgement and cleanup
+// before the controller records a recoverable publication receipt.
+func RefTransactionCommitted(res process.Result, runErr error) bool {
+	return runErr == nil && res.Started && res.Exited && res.ExitCode == 0 &&
+		!res.TimedOut && !res.Cancelled && !res.Signaled &&
+		res.Cleanup == process.CleanupConfirmed && !res.StdoutTruncated &&
+		!res.StderrTruncated && string(res.Stdout) == txnCommittedOutput
+}
 
 // runTxn executes one managed `git update-ref --stdin` transaction: it
 // streams the script, waits for the prepare acknowledgement, runs

@@ -36,7 +36,19 @@ func ReconcilePlan(root, runID string) (state.Snapshot, error) {
 	}
 	var unresolved []*state.Operation
 	for _, op := range ops {
+		snap := w.Snapshot()
 		result, err := state.LoadResult(root, runID, op.Seq)
+		if errors.Is(err, os.ErrNotExist) && op.Kind == state.OpPublish {
+			// The final Git child can be durable before the controller
+			// has written the operation result. Its commit acknowledgement
+			// proves more than an observed ref value or a zero exit alone.
+			if receipt, ok := publicationReceipt(snap, runDir, op); ok {
+				if err := w.StoreResult(receipt); err != nil {
+					return w.Snapshot(), err
+				}
+				result, err = receipt, nil
+			}
+		}
 		switch {
 		case errors.Is(err, os.ErrNotExist), err == nil && result.Cleanup != state.CleanupConfirmed:
 			unresolved = append(unresolved, op)
@@ -44,7 +56,6 @@ func ReconcilePlan(root, runID string) (state.Snapshot, error) {
 		case err != nil:
 			return w.Snapshot(), err
 		}
-		snap := w.Snapshot()
 		expected := snap.ApprovedTip
 		if op.Kind == state.OpPublish && result.Passed {
 			expected = op.ExpectedNew
@@ -55,6 +66,12 @@ func ReconcilePlan(root, runID string) (state.Snapshot, error) {
 		if expected == "" || workspace.CheckRecoveredApprovedTip(runDir, snap.Approval.RepoRoot, expected) != nil {
 			unresolved = append(unresolved, op)
 			continue
+		}
+		if (op.Kind == state.OpPublish && result.Passed) || candidateTransition(result) != "" {
+			if err := workspace.CheckRecoveredCandidate(runDir, snap.Approval.RepoRoot, op.TaskID, op.Attempt, result.Candidate); err != nil {
+				unresolved = append(unresolved, op)
+				continue
+			}
 		}
 		if err := recoverResult(w, snap, op, result, expected); err != nil {
 			return w.Snapshot(), err
@@ -105,6 +122,10 @@ func recoverResult(w *state.Writer, snap state.Snapshot, op *state.Operation, re
 		snap.ResultRefs = append(snap.ResultRefs, op.Seq)
 		recordRecoveredObservation(&snap, op, result)
 	}
+	applyCandidateResult(&snap, result)
+	if task := taskSnapshot(&snap, op.TaskID); task != nil {
+		task.LastOperationSeq = max(task.LastOperationSeq, op.Seq)
+	}
 	if snap.CurrentOperation != nil && snap.CurrentOperation.Seq == op.Seq {
 		snap.CurrentOperation = nil
 	} else {
@@ -117,7 +138,18 @@ func recoverResult(w *state.Writer, snap state.Snapshot, op *state.Operation, re
 }
 
 func recoverPublication(snap *state.Snapshot, op *state.Operation, result state.Result) error {
+	if err := validateRecoveredPublication(*snap, op); err != nil {
+		return err
+	}
 	cur := taskSnapshot(snap, op.TaskID)
+	cur.State, cur.Summary = state.TaskApproved, result.Detail
+	cur.WaitReason = ""
+	snap.ApprovedTip = op.ExpectedNew
+	return nil
+}
+
+func validateRecoveredPublication(snap state.Snapshot, op *state.Operation) error {
+	cur := taskSnapshot(&snap, op.TaskID)
 	if cur == nil || op.ReviewOpSeq == nil || snap.ApprovedTip != op.ExpectedOld ||
 		op.TaskParent != op.ExpectedOld || op.Candidate != op.ExpectedNew || cur.Attempt != op.Attempt ||
 		cur.Candidate != op.Candidate || cur.TaskParent != op.TaskParent {
@@ -125,15 +157,33 @@ func recoverPublication(snap *state.Snapshot, op *state.Operation, result state.
 	}
 	for _, task := range snap.Approval.Plan.Tasks {
 		if task.ID == op.TaskID {
-			if err := checkPublicationEvidence(*snap, task, op.TaskID, op.Candidate, op.TaskParent, op.GateOpSeqs, *op.ReviewOpSeq, op.Attempt); err != nil {
-				return err
-			}
-			cur.State, cur.Summary = state.TaskApproved, result.Detail
-			snap.ApprovedTip = op.ExpectedNew
-			return nil
+			return checkPublicationEvidence(snap, task, op.TaskID, op.Candidate, op.TaskParent, op.GateOpSeqs, *op.ReviewOpSeq, op.Attempt)
 		}
 	}
 	return fmt.Errorf("controller: publication %d refers to an unknown approved task", op.Seq)
+}
+
+func publicationReceipt(snap state.Snapshot, runDir string, op *state.Operation) (state.Result, bool) {
+	children := op.GitProcesses
+	if op.State != state.OpStarted || len(children) == 0 || !children[len(children)-1].RefTransactionCommitted {
+		return state.Result{}, false
+	}
+	if validateRecoveredPublication(snap, op) != nil ||
+		workspace.CheckRecoveredApprovedTip(runDir, snap.Approval.RepoRoot, op.ExpectedNew) != nil ||
+		workspace.CheckRecoveredCandidate(runDir, snap.Approval.RepoRoot, op.TaskID, op.Attempt, op.Candidate) != nil {
+		return state.Result{}, false
+	}
+	detail := "published"
+	if op.ExpectedOld == op.ExpectedNew {
+		detail = "approved without changes"
+	}
+	return state.Result{
+		Version: state.SnapshotVersion, Seq: op.Seq, RunID: snap.RunID, Kind: state.OpPublish,
+		TaskID: op.TaskID, TaskParent: op.TaskParent, Candidate: op.Candidate, Attempt: op.Attempt,
+		Passed: true, Phase: "publish", Detail: detail, GitProcesses: children,
+		Cleanup: state.CleanupConfirmed, CleanupDetail: children[len(children)-1].CleanupDetail,
+		DurationMs: max(0, taskSnapshot(&snap, op.TaskID).ActiveMs-op.TaskActiveAtIntentMs),
+	}, true
 }
 
 func recordRecoveredObservation(snap *state.Snapshot, op *state.Operation, result state.Result) {
@@ -150,17 +200,10 @@ func recordRecoveredObservation(snap *state.Snapshot, op *state.Operation, resul
 		recordImplSession(snap.Sessions, result.SessionID)
 		if task != nil && result.Passed {
 			task.Attempt = fmt.Sprintf("a%d", op.Seq)
+			task.WaitReason = "integration_lane"
 		}
 	case state.OpReview:
 		recordReviewSession(snap.Sessions, result.SessionID)
-	case state.OpGit:
-		if task != nil && result.Passed && result.Attempt != "" && result.Candidate != "" {
-			switch result.Detail {
-			case "sealed", "integrate candidate":
-				task.Attempt, task.Candidate = result.Attempt, result.Candidate
-				task.TaskParent, task.State = result.TaskParent, state.TaskVerifying
-			}
-		}
 	case state.OpVerify:
 		snap.GateHistory = append(snap.GateHistory, state.GateEvidence{
 			OpSeq: op.Seq, TaskID: op.TaskID, GateName: strings.TrimPrefix(result.Phase, "verify:"),

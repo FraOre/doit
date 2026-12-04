@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -124,7 +125,7 @@ func TestSchedulePlan(t *testing.T) {
 		for _, task := range out.Tasks {
 			states[task.ID] = task
 		}
-		if states["alpha"].State != state.TaskBlocked || states["beta"].State != state.TaskBlocked || !strings.Contains(states["beta"].BlockReason, "dependency_blocked") || states["gamma"].State != state.TaskApproved {
+		if states["alpha"].State != state.TaskBlocked || states["beta"].State != state.TaskPending || !strings.Contains(states["beta"].WaitReason, "dependency_blocked") || states["gamma"].State != state.TaskApproved {
 			t.Fatalf("tasks: %+v", states)
 		}
 		if out.Reservations.DeveloperAttempts["beta"] != 0 {
@@ -133,6 +134,33 @@ func TestSchedulePlan(t *testing.T) {
 		log := testGit(t, filepath.Join(state.RunDir(f.stateDir, out.RunID), "git"), "log", "--format=%s", out.ApprovedTip, "^"+f.head)
 		if strings.TrimSpace(log) != "feat: gamma" {
 			t.Fatalf("approved commits: %s", log)
+		}
+	})
+	t.Run("blocked dependency chain stays pending and independent work continues", func(t *testing.T) {
+		tasks := []planTestTask{{id: "alpha", blocked: true}, {id: "beta", deps: []string{"alpha"}}, {id: "delta", deps: []string{"beta"}}, {id: "gamma"}}
+		f, res, devs, revs := planFixture(t, tasks, 2, nil)
+		out := runPlanTest(t, f, res, devs, revs)
+		if out.RunStatus != state.RunCompletedWithBlocked {
+			t.Fatalf("run: %+v", out)
+		}
+		states := map[string]state.TaskState{}
+		for _, task := range out.Tasks {
+			states[task.ID] = task
+		}
+		if states["alpha"].State != state.TaskBlocked || states["beta"].State != state.TaskPending ||
+			states["delta"].State != state.TaskPending || states["gamma"].State != state.TaskApproved {
+			t.Fatalf("task states: %+v", states)
+		}
+		for _, id := range []string{"beta", "delta"} {
+			if !strings.Contains(states[id].WaitReason, "dependency_blocked: alpha") {
+				t.Fatalf("task %s missing transitive wait reason: %q", id, states[id].WaitReason)
+			}
+			if out.Reservations.DeveloperAttempts[id] != 0 {
+				t.Fatalf("waiting task %s launched", id)
+			}
+		}
+		if out.Reservations.DeveloperAttempts["gamma"] != 1 {
+			t.Fatalf("independent task did not run: %+v", out.Reservations.DeveloperAttempts)
 		}
 	})
 }
@@ -173,12 +201,25 @@ fi
 		}
 		return os.WriteFile(filepath.Join(markers, "alpha-done"), nil, 0o600)
 	}
+	var waiting state.TaskState
+	revs["alpha"].Steps[0].Diagnostic = func(string) error {
+		snap := mustLoadSnapshot(t, f.stateDir, currentRunIDForState(t, f.stateDir))
+		waiting = *taskSnapshot(&snap, "beta")
+		return nil
+	}
 	testWriteExe(t, f.binDir, "dev-tool", dev)
 	testWriteExe(t, f.binDir, "rev-tool", review)
 	res := validateSingle(t, f)
 	out := runPlanTest(t, f, res, devs, revs)
 	if out.RunStatus != state.RunCompleted {
 		t.Fatalf("run: %+v", out)
+	}
+	if waiting.WaitReason != "integration_lane" || waiting.LastOperationSeq == 0 || waiting.IntegratedCheckpoint != "" {
+		t.Fatalf("ready beta did not persist its integration wait and operation: %+v", waiting)
+	}
+	snap := mustLoadSnapshot(t, f.stateDir, out.RunID)
+	if !slices.IsSorted(snap.ResultRefs) {
+		t.Fatalf("result references are not in sequence order: %v", snap.ResultRefs)
 	}
 	for _, marker := range []string{"overlap", "review-overlap", "gates"} {
 		if _, err := os.Stat(filepath.Join(markers, marker)); err != nil {

@@ -590,6 +590,27 @@ func TestOutstandingOperationsAndOwnedLaunch(t *testing.T) {
 	if got.HasUnresolvedExecution() {
 		t.Fatal("all completed operations should clear execution fence")
 	}
+	if len(got.ResultRefs) != 2 || got.ResultRefs[0] != 1 || got.ResultRefs[1] != 2 {
+		t.Fatalf("result references must be sequence ordered after reverse completion: %v", got.ResultRefs)
+	}
+	raw, err := os.ReadFile(SnapshotPath(root, w.RunID()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persisted Snapshot
+	if err := json.Unmarshal(raw, &persisted); err != nil || len(persisted.ResultRefs) != 2 ||
+		persisted.ResultRefs[0] != 1 || persisted.ResultRefs[1] != 2 {
+		t.Fatalf("durable JSON order = %v, decode error = %v", persisted.ResultRefs, err)
+	}
+	persisted.ResultRefs = []uint64{2, 1}
+	legacy, err := json.Marshal(persisted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := parseSnapshot(legacy)
+	if err != nil || len(loaded.ResultRefs) != 2 || loaded.ResultRefs[0] != 1 || loaded.ResultRefs[1] != 2 {
+		t.Fatalf("legacy result order = %v, decode error = %v", loaded.ResultRefs, err)
+	}
 }
 
 func TestRecoveryAccountingCapacityAndTipAdvance(t *testing.T) {

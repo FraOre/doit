@@ -417,10 +417,12 @@ func publishApproved(ctx context.Context, w *state.Writer, store *workspace.Stor
 	published := taskSnapshot(&nxt, taskID)
 	published.State = state.TaskApproved
 	published.Summary = result.Detail
+	published.WaitReason = ""
 	if clocks.plan == nil {
 		nxt.RunStatus = state.RunCompleted
 	} else {
 		nxt.ApprovedTip = candidate
+		published.LastOperationSeq = seq
 	}
 	result.Attempt = attempt
 	result.GitProcesses = nxt.CurrentOperation.GitProcesses

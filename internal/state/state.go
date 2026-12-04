@@ -63,6 +63,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -237,6 +238,9 @@ type TaskState struct {
 	State            string `json:"state"`
 	ActiveMs         int64  `json:"active_ms"`
 	ActiveIncomplete bool   `json:"active_incomplete"`
+	ActivatedAt      string `json:"activated_at,omitempty"`
+	WaitReason       string `json:"wait_reason,omitempty"`
+	LastOperationSeq uint64 `json:"last_operation_seq,omitempty"`
 	WorkspacePath    string `json:"workspace_path,omitempty"`
 	Summary          string `json:"summary,omitempty"`
 	// Implementer records the current correction role: "" or "developer"
@@ -246,7 +250,9 @@ type TaskState struct {
 	// BlockReason records the stable reason a task became blocked.
 	BlockReason string `json:"block_reason,omitempty"`
 	// Candidate is the latest sealed candidate commit for the task.
-	Candidate string `json:"candidate,omitempty"`
+	Candidate            string `json:"candidate,omitempty"`
+	IntegratedCheckpoint string `json:"integrated_checkpoint,omitempty"`
+	RememberedParent     string `json:"remembered_parent,omitempty"`
 	// TaskParent is the approved tip the current candidate was sealed from.
 	TaskParent         string   `json:"task_parent,omitempty"`
 	WorktreeParent     string   `json:"worktree_parent,omitempty"`
@@ -304,16 +310,17 @@ type VerdictEvidence struct {
 // GitProcess records one managed subprocess within a compound Git operation.
 // Its identity is evidence only and never authorizes a signal.
 type GitProcess struct {
-	Command       string `json:"command"`
-	PID           int    `json:"pid"`
-	PGID          int    `json:"pgid"`
-	Cleanup       string `json:"cleanup,omitempty"`
-	CleanupDetail string `json:"cleanup_detail,omitempty"`
-	Exited        bool   `json:"exited,omitempty"`
-	ExitCode      int    `json:"exit_code"`
-	TimedOut      bool   `json:"timed_out,omitempty"`
-	Cancelled     bool   `json:"cancelled,omitempty"`
-	Signal        string `json:"signal,omitempty"`
+	Command                 string `json:"command"`
+	PID                     int    `json:"pid"`
+	PGID                    int    `json:"pgid"`
+	Cleanup                 string `json:"cleanup,omitempty"`
+	CleanupDetail           string `json:"cleanup_detail,omitempty"`
+	Exited                  bool   `json:"exited,omitempty"`
+	ExitCode                int    `json:"exit_code"`
+	TimedOut                bool   `json:"timed_out,omitempty"`
+	Cancelled               bool   `json:"cancelled,omitempty"`
+	Signal                  string `json:"signal,omitempty"`
+	RefTransactionCommitted bool   `json:"ref_transaction_committed,omitempty"`
 }
 
 // Operation is the persisted intent for one agent, verification or Git step.
@@ -359,6 +366,7 @@ type Snapshot struct {
 	OpSeqHighWater       uint64               `json:"op_seq_high_water"`
 	RecoveryAccountedSeq uint64               `json:"recovery_accounted_seq,omitempty"`
 	CreatedAt            string               `json:"created_at"`
+	StartedAt            string               `json:"started_at,omitempty"`
 	UpdatedAt            string               `json:"updated_at"`
 	Approval             Approval             `json:"approval"`
 	RunStatus            string               `json:"run_status"`
@@ -851,6 +859,11 @@ func validateGitProcesses(kind string, processes []GitProcess, completed bool) e
 		if err := checkText(child.CleanupDetail, "Git process cleanup detail", maxCleanupDetail); err != nil {
 			return err
 		}
+		if child.RefTransactionCommitted && (kind != OpPublish || i != len(processes)-1 ||
+			child.Command != "git update-ref" || !child.Exited || child.ExitCode != 0 ||
+			child.Cleanup != CleanupConfirmed || child.TimedOut || child.Cancelled || child.Signal != "") {
+			return fmt.Errorf("state: invalid completed publication ref transaction evidence")
+		}
 		if child.Cleanup == CleanupConfirmed {
 			continue
 		}
@@ -942,7 +955,7 @@ var snapshotFields = map[string]bool{
 	"version": true, "run_id": true, "revision": true, "generation": true,
 	"op_seq_high_water":      true,
 	"recovery_accounted_seq": true,
-	"created_at":             true, "updated_at": true, "approval": true, "run_status": true,
+	"created_at":             true, "started_at": true, "updated_at": true, "approval": true, "run_status": true,
 	"run_active_ms": true, "run_active_incomplete": true, "uncertain_budget_ms": true,
 	"tasks": true, "sessions": true, "reservations": true, "usage": true,
 	"gate_history": true, "review_history": true, "result_refs": true,
@@ -1072,6 +1085,11 @@ func validateSnapshot(s Snapshot) error {
 	if err := checkTimestamp(s.CreatedAt, "snapshot created_at"); err != nil {
 		return err
 	}
+	if s.StartedAt != "" {
+		if err := checkTimestamp(s.StartedAt, "snapshot started_at"); err != nil {
+			return err
+		}
+	}
 	if err := checkTimestamp(s.UpdatedAt, "snapshot updated_at"); err != nil {
 		return err
 	}
@@ -1109,6 +1127,14 @@ func validateSnapshot(s Snapshot) error {
 		}
 		if t.ActiveMs < 0 || t.ActiveMs > maxTimeoutMs {
 			return fmt.Errorf("state: task %q active_ms is out of range", t.ID)
+		}
+		if t.ActivatedAt != "" {
+			if err := checkTimestamp(t.ActivatedAt, fmt.Sprintf("task %q activated_at", t.ID)); err != nil {
+				return err
+			}
+		}
+		if err := checkText(t.WaitReason, fmt.Sprintf("task %q wait_reason", t.ID), maxSummaryLen); err != nil {
+			return err
 		}
 		if t.UncertainBudgetMs < 0 || t.UncertainBudgetMs > maxTimeoutMs {
 			return fmt.Errorf("state: task %q uncertain_budget_ms is out of range", t.ID)
@@ -1163,6 +1189,19 @@ func validateSnapshot(s Snapshot) error {
 			if err := checkHex(t.Candidate, fmt.Sprintf("task %q candidate", t.ID), true); err != nil {
 				return err
 			}
+		}
+		if t.IntegratedCheckpoint != "" {
+			if err := checkHex(t.IntegratedCheckpoint, fmt.Sprintf("task %q integrated_checkpoint", t.ID), true); err != nil {
+				return err
+			}
+		}
+		if t.RememberedParent != "" {
+			if err := checkHex(t.RememberedParent, fmt.Sprintf("task %q remembered_parent", t.ID), true); err != nil {
+				return err
+			}
+		}
+		if t.LastOperationSeq > s.OpSeqHighWater {
+			return fmt.Errorf("state: task %q last operation exceeds the sequence high-water mark", t.ID)
 		}
 		if t.TaskParent != "" {
 			if err := checkHex(t.TaskParent, fmt.Sprintf("task %q task_parent", t.ID), true); err != nil {
@@ -1325,6 +1364,8 @@ func parseSnapshot(data []byte) (Snapshot, error) {
 	if err := validateSnapshot(s); err != nil {
 		return s, err
 	}
+	// Older concurrent snapshots could list references in completion order.
+	slices.Sort(s.ResultRefs)
 	return s, nil
 }
 
