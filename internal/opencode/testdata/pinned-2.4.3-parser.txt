@@ -1,0 +1,37 @@
+# Pinned OpenCode 2.4.3 parser fixture (authoritative source:
+# https://github.com/anomalyco/opencode/blob/v2.4.3/packages/cli/src/commands/commands.ts)
+#
+# run command (commands.ts):
+#   format: Flag.Literals("format", ["default", "json"])  -- Output format
+#   message: Argument.String("message") variadic min:0   -- Message to send
+#   session: Flag.String("session") optional               -- Session ID to continue
+#   model: Flag.String("model") optional                   -- provider/model#variant
+#   agent: Flag.String("agent") optional
+#   title, archived, thinking, ... (see commands.ts)
+# Effect/cli terminates option parsing at a standalone "--", so the prompt
+# after "--" is treated as the variadic message positional even when it starts
+# with "-". This is the pinned evidence for end-of-options handling when
+# `run --help` omits the marker. Inference-free probe: scan `run --help`
+# fields for an exact "--" token (hasEndOfOptionsToken).
+#
+# session list command (commands.ts):
+#   format: Flag.Literals("format", ["table", "json"])    -- Output format
+#   max-count (--max-count, -n): Int, >=1, optional        -- Limit to N most recent
+# JSON support requires "json" as an accepted value of "--format" in both run
+# and session help (formatAcceptsJSON looks for a discrete "json" within 120
+# bytes of a "--format" occurrence, rejecting "--format table" plus an
+# unrelated "--json-log").
+#
+# Renderer (packages/cli/src/run/noninteractive.ts):
+#   live text events emit only the unseen suffix per logical (kind, messageID,
+#   ordinal) key; reconcile emits the remaining suffix with a projected part ID
+#   (prt_<msg>_text-N) differing from the live part ID (prt_<evt>). Grouping
+#   suffixes by messageID merges live plus reconcile while keeping distinct
+#   assistant messages separate. Usage is per step_finish part.tokens
+#   TokenUsage.Info {input, output, reasoning, cache:{read,write}}.
+
+run format literals: ["default", "json"]
+run message: variadic positional after "--"
+session list format literals: ["table", "json"]
+session list max-count flag: --max-count
+end-of-options: "--" terminates option parsing
