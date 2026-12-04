@@ -237,15 +237,28 @@ type TaskState struct {
 	ActiveIncomplete bool   `json:"active_incomplete"`
 	WorkspacePath    string `json:"workspace_path,omitempty"`
 	Summary          string `json:"summary,omitempty"`
+	// Implementer records the current correction role: "" or "developer"
+	// means the economical developer owns implementation; "lead" means the
+	// technical lead has taken over and remains implementer for the task.
+	Implementer string `json:"implementer,omitempty"`
+	// BlockReason records the stable reason a task became blocked.
+	BlockReason string `json:"block_reason,omitempty"`
+	// Candidate is the latest sealed candidate commit for the task.
+	Candidate string `json:"candidate,omitempty"`
+	// TaskParent is the approved tip the current candidate was sealed from.
+	TaskParent string `json:"task_parent,omitempty"`
 }
 
 // Reservations is the durable paid-work ledger. A paid spawn reserves its
-// role invocation and attempt or cycle in the same snapshot write as its
-// intent, so the reservation survives interruption or launch failure.
+// role invocation and matching developer attempt, lead correction or review
+// cycle in the same atomic revision, so the reservation survives interruption
+// or launch failure. Lead implementation shares the reviewer invocation
+// budget with review but consumes the separate lead correction counter.
 type Reservations struct {
 	DeveloperInvocations int            `json:"developer_invocations"`
 	ReviewerInvocations  int            `json:"reviewer_invocations"`
 	DeveloperAttempts    map[string]int `json:"developer_attempts"`
+	LeadCorrections      map[string]int `json:"lead_corrections"`
 	ReviewCycles         map[string]int `json:"review_cycles"`
 }
 
@@ -287,6 +300,7 @@ type Operation struct {
 	Paid                bool     `json:"paid"`
 	ReservedInvocation  bool     `json:"reserved_invocation,omitempty"`
 	ReservedAttempt     bool     `json:"reserved_attempt,omitempty"`
+	ReservedLead        bool     `json:"reserved_lead_correction,omitempty"`
 	ReservedCycle       bool     `json:"reserved_cycle,omitempty"`
 	InFlightAllowanceMs int64    `json:"in_flight_allowance_ms"`
 	PID                 int      `json:"pid,omitempty"`
@@ -346,6 +360,16 @@ type Result struct {
 	CleanupDetail string `json:"cleanup_detail,omitempty"`
 	TaskParent    string `json:"task_parent,omitempty"`
 	Candidate     string `json:"candidate,omitempty"`
+	// Observed usage and timing evidence per invocation. Nil means the
+	// measurement was missing and is recorded explicitly as unknown.
+	InputTokens  *int64 `json:"input_tokens,omitempty"`
+	OutputTokens *int64 `json:"output_tokens,omitempty"`
+	CachedTokens *int64 `json:"cached_tokens,omitempty"`
+	// Phase names the controller phase that produced the result
+	// (for example "develop", "verify:<gate>", "review", "publish").
+	Phase string `json:"phase,omitempty"`
+	// Model records the operator-configured model identity for paid turns.
+	Model string `json:"model,omitempty"`
 }
 
 // HasUnresolvedExecution reports whether the snapshot fences new work: any
@@ -593,6 +617,16 @@ func validateApproval(a Approval) error {
 	if len(a.Config.Reviewer.Argv) == 0 || strings.TrimSpace(a.Config.Reviewer.Model) == "" {
 		return fmt.Errorf("state: approval reviewer config is incomplete")
 	}
+	// MVP-06 additions: allow zero as legacy (pre-MVP-06 snapshots) while
+	// requiring in-range values when present.
+	if v := a.Config.Limits.TechnicalLeadCorrections; v != 0 && (v < 1 || v > 100) {
+		return fmt.Errorf("state: approval technical_lead_corrections is out of range")
+	}
+	for _, s := range []string{a.Config.Sessions.Developer, a.Config.Sessions.Review, a.Config.Sessions.LeadImplementation} {
+		if s != "" && s != "fresh" && s != "reuse" {
+			return fmt.Errorf("state: approval session policy must be fresh or reuse")
+		}
+	}
 	return nil
 }
 
@@ -627,13 +661,30 @@ func validateOperation(op *Operation) error {
 			if !op.ReservedAttempt {
 				return fmt.Errorf("state: paid developer operation requires a reserved attempt")
 			}
-			if op.ReservedCycle {
-				return fmt.Errorf("state: paid developer operation must not reserve a review cycle")
+			if op.ReservedCycle || op.ReservedLead {
+				return fmt.Errorf("state: paid developer operation must not reserve a review cycle or lead correction")
 			}
 		}
 		if op.Role == RoleReviewer {
-			if !op.ReservedCycle {
-				return fmt.Errorf("state: paid reviewer operation requires a reserved review cycle")
+			// Reviewer role covers both structured review (ReservedCycle)
+			// and direct lead implementation (ReservedLead). Exactly one of
+			// the two task counters must be reserved.
+			hasCycle := op.ReservedCycle
+			hasLead := op.ReservedLead
+			if op.Kind == OpReview {
+				if !hasCycle || hasLead {
+					return fmt.Errorf("state: paid reviewer operation requires a reserved review cycle")
+				}
+			} else if op.Kind == OpDevelop {
+				if !hasLead || hasCycle {
+					return fmt.Errorf("state: paid lead operation requires a reserved lead correction")
+				}
+			} else {
+				// Publish, verify and git reviewer steps, if ever paid,
+				// must still reserve exactly one applicable counter.
+				if hasCycle == hasLead {
+					return fmt.Errorf("state: paid reviewer operation must reserve exactly one cycle or lead correction")
+				}
 			}
 			if op.ReservedAttempt {
 				return fmt.Errorf("state: paid reviewer operation must not reserve a developer attempt")
@@ -642,7 +693,7 @@ func validateOperation(op *Operation) error {
 		if op.Role != RoleDeveloper && op.Role != RoleReviewer {
 			return fmt.Errorf("state: paid operation role %q is unknown", op.Role)
 		}
-	} else if op.ReservedInvocation || op.ReservedAttempt || op.ReservedCycle {
+	} else if op.ReservedInvocation || op.ReservedAttempt || op.ReservedCycle || op.ReservedLead {
 		return fmt.Errorf("state: unpaid operation must not carry a reservation")
 	}
 	if op.InFlightAllowanceMs < 0 || op.InFlightAllowanceMs > maxTimeoutMs {
@@ -750,6 +801,17 @@ func validateResult(r Result) error {
 			return err
 		}
 	}
+	for _, tok := range []*int64{r.InputTokens, r.OutputTokens, r.CachedTokens} {
+		if tok != nil && *tok < 0 {
+			return fmt.Errorf("state: result token observations must not be negative")
+		}
+	}
+	if err := checkText(r.Phase, "result phase", 128); err != nil {
+		return err
+	}
+	if err := checkText(r.Model, "result model", 256); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -767,6 +829,8 @@ var resultFields = map[string]bool{
 	"version": true, "seq": true, "run_id": true, "kind": true, "task_id": true,
 	"passed": true, "duration_ms": true, "detail": true, "output_excerpt": true,
 	"cleanup": true, "cleanup_detail": true, "task_parent": true, "candidate": true,
+	"input_tokens": true, "output_tokens": true, "cached_tokens": true,
+	"phase": true, "model": true,
 }
 
 func checkTopFields(data []byte, allowed map[string]bool, what string) error {
@@ -856,6 +920,24 @@ func validateSnapshot(s Snapshot) error {
 		if err := checkText(t.Summary, fmt.Sprintf("task %q summary", t.ID), maxSummaryLen); err != nil {
 			return err
 		}
+		switch t.Implementer {
+		case "", "developer", "lead":
+		default:
+			return fmt.Errorf("state: task %q has unknown implementer %q", t.ID, t.Implementer)
+		}
+		if err := checkText(t.BlockReason, fmt.Sprintf("task %q block_reason", t.ID), maxSummaryLen); err != nil {
+			return err
+		}
+		if t.Candidate != "" {
+			if err := checkHex(t.Candidate, fmt.Sprintf("task %q candidate", t.ID), true); err != nil {
+				return err
+			}
+		}
+		if t.TaskParent != "" {
+			if err := checkHex(t.TaskParent, fmt.Sprintf("task %q task_parent", t.ID), true); err != nil {
+				return err
+			}
+		}
 	}
 	if len(s.Sessions) > maxMapEntries {
 		return fmt.Errorf("state: snapshot sessions exceed %d entries", maxMapEntries)
@@ -877,7 +959,7 @@ func validateSnapshot(s Snapshot) error {
 	if s.Reservations.ReviewerInvocations < 0 || s.Reservations.ReviewerInvocations > 1000000 {
 		return fmt.Errorf("state: reviewer_invocations is out of range")
 	}
-	if len(s.Reservations.DeveloperAttempts) > maxMapEntries || len(s.Reservations.ReviewCycles) > maxMapEntries {
+	if len(s.Reservations.DeveloperAttempts) > maxMapEntries || len(s.Reservations.ReviewCycles) > maxMapEntries || len(s.Reservations.LeadCorrections) > maxMapEntries {
 		return fmt.Errorf("state: reservation maps exceed %d entries", maxMapEntries)
 	}
 	for k, v := range s.Reservations.DeveloperAttempts {
@@ -886,6 +968,14 @@ func validateSnapshot(s Snapshot) error {
 		}
 		if v < 0 || v > 1000000 {
 			return fmt.Errorf("state: developer_attempts is out of range")
+		}
+	}
+	for k, v := range s.Reservations.LeadCorrections {
+		if !slugRe.MatchString(k) {
+			return fmt.Errorf("state: lead_corrections has invalid task ID")
+		}
+		if v < 0 || v > 1000000 {
+			return fmt.Errorf("state: lead_corrections is out of range")
 		}
 	}
 	for k, v := range s.Reservations.ReviewCycles {

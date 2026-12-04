@@ -5,9 +5,9 @@
 doit is a local-first, deterministic CLI orchestrator for autonomous,
 plan-driven software development across AI coding agents.
 
-It automates the implementation, testing, review, and correction
-lifecycle of an approved development plan while minimizing expensive
-AI model usage and repetitive human coordination.
+Its primary goal is unattended execution of an approved development plan.
+The design retains usage and timing evidence so operators can measure
+whether using multiple models reduces inference costs.
 
 ## Project Status
 
@@ -58,8 +58,8 @@ doit manages their execution lifecycle.
 
 ## Initial Agent Integrations
 
-- Codex CLI: technical leadership and code review.
-- OpenCode CLI: implementation, testing, and corrections.
+- Codex CLI handles technical leadership, review and bounded takeover.
+- OpenCode CLI handles initial implementation, testing and ordinary corrections.
 
 Specific AI models are configurable and are not hardcoded into
 the orchestrator.
@@ -94,36 +94,19 @@ They are not implemented yet (except `help`, `version` and `validate` above).
 
 ## Planned Workflow
 
-    Approved development plan
-              |
-              v
-       Select eligible task
-              |
-              v
-       Developer implements
-              |
-              v
-       Automated verification
-              |
-              v
-       Technical lead reviews
-              |
-         +----+----+
-         |         |
-      Approved   Changes requested
-         |         |
-         |         v
-         |      Developer corrects
-         |         |
-         |      Verify and review
-         |         |
-         +---------+
-              |
-              v
-       Select next task
+1. The economical developer model implements the next eligible task.
+2. The controller runs mandatory gates after the agent exits and sends a
+   passing candidate for technical lead review.
+3. If mandatory defects remain, the developer gets up to two ordinary
+   correction cycles by default. The lead then takes over for up to two
+   correction cycles by default, within the remaining budgets.
+4. The controller accepts the exact candidate after mandatory gates and
+   independent review. If the task runs out of budget, doit preserves the
+   work and blocks the task. Independent tasks may continue when safe.
 
-Tasks that exceed their execution limits are blocked and reported.
-Independent tasks may continue when safe.
+Developer turns start fresh by default. Review keeps a task-local session
+and supplies a self-contained handoff for corrections. After lead
+implementation, acceptance uses an independent review session.
 
 ## Technology
 

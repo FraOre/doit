@@ -265,20 +265,52 @@ func TestProcessGroupLifecycle(t *testing.T) {
 		// The leader closes stdio at once, so the drain completes
 		// immediately, then handles TERM with a 400ms cleanup that
 		// records itself. Cutting the grace short would KILL the
-		// handler mid-cleanup.
+		// handler mid-cleanup. The ready marker proves the trap is
+		// installed before cancellation is triggered, so TERM cannot
+		// arrive before the handler exists.
 		script := writeScript(t, "grace.sh", "#!/bin/sh\nexec 1>&- 2>&-\ntrap 'sleep 0.4; echo cleaned > \"$1/clean\"; exit 0' TERM\necho ready > \"$1/ready\"\nsleep 30\n")
 		r := New()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		type runOut struct {
+			res Result
+			err error
+		}
+		done := make(chan runOut, 1)
 		start := time.Now()
-		res, err := r.Run(context.Background(), Spec{
-			Path: script, Args: []string{dir}, Dir: dir,
-			Env: testEnv(t, nil, nil), Timeout: 500 * time.Millisecond,
-		})
+		go func() {
+			res, err := r.Run(ctx, Spec{
+				Path: script, Args: []string{dir}, Dir: dir,
+				Env: testEnv(t, nil, nil),
+			})
+			done <- runOut{res: res, err: err}
+		}()
+		// Synchronize on confirmed trap installation: the script
+		// creates the marker only after installing TERM handling.
+		waitFor(t, 10*time.Second, func() bool {
+			b, err := os.ReadFile(filepath.Join(dir, "ready"))
+			return err == nil && string(b) == "ready\n"
+		}, "trap installation")
+		// Streams were closed before the trap was installed, so the
+		// drain is already complete here; cancellation now must still
+		// honor the full TERM grace.
+		cancel()
+		var out runOut
+		select {
+		case out = <-done:
+		case <-time.After(15 * time.Second):
+			t.Fatal("background run did not settle after cancel")
+		}
 		elapsed := time.Since(start)
+		res, err := out.res, out.err
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !res.TimedOut {
-			t.Fatalf("deadline must win: %+v", res)
+		if res.TimedOut {
+			t.Fatalf("cancel must not report timeout: %+v", res)
+		}
+		if !res.Cancelled {
+			t.Fatalf("cancel must be reported: %+v", res)
 		}
 		if !res.TermSent {
 			t.Fatalf("cancel must TERM: %+v", res)

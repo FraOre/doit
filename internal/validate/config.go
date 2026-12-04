@@ -31,16 +31,27 @@ type VerificationConfig struct {
 
 // Limits is the validated execution budget configuration.
 type Limits struct {
-	DevelopmentAttempts  int
-	ReviewCycles         int
-	AgentTimeout         time.Duration
-	VerificationTimeout  time.Duration
-	TaskTimeout          time.Duration
-	RunTimeout           time.Duration
-	DeveloperInvocations int
-	ReviewerInvocations  int
-	DeveloperTokens      *int64
-	ReviewerTokens       *int64
+	DevelopmentAttempts      int
+	TechnicalLeadCorrections int
+	ReviewCycles             int
+	AgentTimeout             time.Duration
+	VerificationTimeout      time.Duration
+	TaskTimeout              time.Duration
+	RunTimeout               time.Duration
+	DeveloperInvocations     int
+	ReviewerInvocations      int
+	DeveloperTokens          *int64
+	ReviewerTokens           *int64
+}
+
+// SessionPolicy selects fresh or task-local reuse by invocation purpose.
+// Developer turns default to fresh, review defaults to reuse and lead
+// implementation defaults to fresh. Implementation and review sessions
+// remain separate even after an override.
+type SessionPolicy struct {
+	Developer          string
+	Review             string
+	LeadImplementation string
 }
 
 // Config is a validated configuration with defaults applied.
@@ -50,18 +61,28 @@ type Config struct {
 	Reviewer     AgentConfig
 	Verification VerificationConfig
 	Limits       Limits
+	Sessions     SessionPolicy
 }
 
 func defaultLimits() Limits {
 	return Limits{
-		DevelopmentAttempts:  3,
-		ReviewCycles:         2,
-		AgentTimeout:         mustDur("20m"),
-		VerificationTimeout:  mustDur("5m"),
-		TaskTimeout:          mustDur("60m"),
-		RunTimeout:           mustDur("6h"),
-		DeveloperInvocations: 30,
-		ReviewerInvocations:  15,
+		DevelopmentAttempts:      3,
+		TechnicalLeadCorrections: 2,
+		ReviewCycles:             2,
+		AgentTimeout:             mustDur("20m"),
+		VerificationTimeout:      mustDur("5m"),
+		TaskTimeout:              mustDur("60m"),
+		RunTimeout:               mustDur("6h"),
+		DeveloperInvocations:     30,
+		ReviewerInvocations:      15,
+	}
+}
+
+func defaultSessions() SessionPolicy {
+	return SessionPolicy{
+		Developer:          "fresh",
+		Review:             "reuse",
+		LeadImplementation: "fresh",
 	}
 }
 
@@ -84,7 +105,7 @@ func parseConfig(data []byte) (Config, error) {
 	if err != nil {
 		return c, err
 	}
-	allowed := map[string]bool{"version": true, "developer": true, "reviewer": true, "verification": true, "limits": true}
+	allowed := map[string]bool{"version": true, "developer": true, "reviewer": true, "verification": true, "limits": true, "sessions": true}
 	for k := range fields {
 		if !allowed[k] {
 			return c, fail(k, "unknown field")
@@ -129,6 +150,13 @@ func parseConfig(data []byte) (Config, error) {
 		}
 	}
 	c.Limits = lim
+	sess := defaultSessions()
+	if sRaw, ok := fields["sessions"]; ok {
+		if err := parseSessions(sRaw, &sess); err != nil {
+			return c, err
+		}
+	}
+	c.Sessions = sess
 	// Cross-field: OpenCode variant plus reasoning.
 	if strings.Contains(c.Developer.Model, "#") && c.Developer.Reasoning != "" {
 		return c, fail("developer.reasoning", "must be empty when model embeds a variant")
@@ -383,7 +411,7 @@ func parseLimits(raw json.RawMessage, lim *Limits) error {
 		return err
 	}
 	allowed := map[string]bool{
-		"development_attempts": true, "review_cycles": true, "agent_timeout": true,
+		"development_attempts": true, "technical_lead_corrections": true, "review_cycles": true, "agent_timeout": true,
 		"verification_timeout": true, "task_timeout": true, "run_timeout": true,
 		"developer_invocations": true, "reviewer_invocations": true,
 		"developer_tokens": true, "reviewer_tokens": true,
@@ -412,6 +440,16 @@ func parseLimits(raw json.RawMessage, lim *Limits) error {
 			return fail(path+".review_cycles", "must be 1-100")
 		}
 		lim.ReviewCycles = int(n)
+	}
+	if r, ok := fields["technical_lead_corrections"]; ok {
+		n, err := expectInt(r, path+".technical_lead_corrections")
+		if err != nil {
+			return err
+		}
+		if n < 1 || n > 100 {
+			return fail(path+".technical_lead_corrections", "must be 1-100")
+		}
+		lim.TechnicalLeadCorrections = int(n)
 	}
 	if r, ok := fields["agent_timeout"]; ok {
 		d, err := expectDur(r, path+".agent_timeout")
@@ -525,4 +563,43 @@ func expectTokenLimit(raw json.RawMessage, path string) (int64, bool, error) {
 		return 0, false, fail(path, "must be a positive token limit or null")
 	}
 	return n, true, nil
+}
+
+func parseSessions(raw json.RawMessage, sess *SessionPolicy) error {
+	const path = "sessions"
+	if isNull(raw) {
+		return fail(path, "must not be null")
+	}
+	fields, _, err := objectFields(raw, path)
+	if err != nil {
+		return err
+	}
+	allowed := map[string]bool{"developer": true, "review": true, "lead_implementation": true}
+	for k := range fields {
+		if !allowed[k] {
+			return fail(path+"."+k, "unknown field")
+		}
+	}
+	for _, k := range []string{"developer", "review", "lead_implementation"} {
+		r, ok := fields[k]
+		if !ok {
+			continue
+		}
+		s, err := expectString(r, path+"."+k)
+		if err != nil {
+			return err
+		}
+		if s != "fresh" && s != "reuse" {
+			return fail(path+"."+k, "must be \"fresh\" or \"reuse\"")
+		}
+		switch k {
+		case "developer":
+			sess.Developer = s
+		case "review":
+			sess.Review = s
+		case "lead_implementation":
+			sess.LeadImplementation = s
+		}
+	}
+	return nil
 }

@@ -295,7 +295,7 @@ func CreateRunWithHooks(root string, appr Approval, hooks FileHooks) (*Writer, e
 		RunStatus:     RunCreated,
 		Tasks:         []TaskState{},
 		Sessions:      map[string]string{},
-		Reservations:  Reservations{DeveloperAttempts: map[string]int{}, ReviewCycles: map[string]int{}},
+		Reservations:  Reservations{DeveloperAttempts: map[string]int{}, LeadCorrections: map[string]int{}, ReviewCycles: map[string]int{}},
 		Usage:         map[string]RoleUsage{},
 		GateHistory:   []GateEvidence{},
 		ReviewHistory: []VerdictEvidence{},
@@ -620,6 +620,7 @@ func reservationsEqual(a, b Reservations) bool {
 	return a.DeveloperInvocations == b.DeveloperInvocations &&
 		a.ReviewerInvocations == b.ReviewerInvocations &&
 		ledgerEqual(a.DeveloperAttempts, b.DeveloperAttempts) &&
+		ledgerEqual(a.LeadCorrections, b.LeadCorrections) &&
 		ledgerEqual(a.ReviewCycles, b.ReviewCycles)
 }
 
@@ -665,6 +666,7 @@ func checkSameOperationBinding(prevOp, nextOp *Operation) error {
 	if nextOp.Paid != prevOp.Paid || nextOp.Role != prevOp.Role ||
 		nextOp.ReservedInvocation != prevOp.ReservedInvocation ||
 		nextOp.ReservedAttempt != prevOp.ReservedAttempt ||
+		nextOp.ReservedLead != prevOp.ReservedLead ||
 		nextOp.ReservedCycle != prevOp.ReservedCycle {
 		return fmt.Errorf("state: operation %d must retain its original reservation", nextOp.Seq)
 	}
@@ -693,10 +695,10 @@ func checkSameOperationBinding(prevOp, nextOp *Operation) error {
 }
 
 // checkReservationAdvance enforces atomic paid reservations: a new paid
-// intent reserves exactly one role invocation and the matching attempt or
-// cycle in the same revision, while updates to the same operation and all
-// unpaid steps leave the ledger untouched. Missing, reused or
-// double-counted reservations fail closed.
+// intent reserves exactly one role invocation and the matching developer
+// attempt, lead correction or review cycle in the same revision, while
+// updates to the same operation and all unpaid steps leave the ledger
+// untouched. Missing, reused or double-counted reservations fail closed.
 func checkReservationAdvance(prevRes, nextRes Reservations, prevOp, nextOp *Operation) error {
 	if prevOp != nil && nextOp != nil && prevOp.Seq == nextOp.Seq {
 		// Updates to the same operation retain its original reservation
@@ -721,18 +723,73 @@ func checkReservationAdvance(prevRes, nextRes Reservations, prevOp, nextOp *Oper
 			}
 			if intOrZero(nextRes.DeveloperAttempts, nextOp.TaskID) != intOrZero(prevRes.DeveloperAttempts, nextOp.TaskID)+1 ||
 				!ledgerEqualExcept(nextRes.DeveloperAttempts, prevRes.DeveloperAttempts, nextOp.TaskID) ||
-				!ledgerEqual(nextRes.ReviewCycles, prevRes.ReviewCycles) {
+				!ledgerEqual(nextRes.ReviewCycles, prevRes.ReviewCycles) ||
+				!ledgerEqual(nextRes.LeadCorrections, prevRes.LeadCorrections) {
 				return fmt.Errorf("state: paid developer operation %d must reserve exactly one new attempt for task %q", nextOp.Seq, nextOp.TaskID)
+			}
+			if nextOp.ReservedAttempt != true || nextOp.ReservedCycle || nextOp.ReservedLead {
+				return fmt.Errorf("state: paid developer operation %d has invalid reservation flags", nextOp.Seq)
 			}
 		case RoleReviewer:
 			if nextRes.ReviewerInvocations != prevRes.ReviewerInvocations+1 ||
 				nextRes.DeveloperInvocations != prevRes.DeveloperInvocations {
 				return fmt.Errorf("state: paid reviewer operation %d must reserve exactly one new reviewer invocation", nextOp.Seq)
 			}
-			if intOrZero(nextRes.ReviewCycles, nextOp.TaskID) != intOrZero(prevRes.ReviewCycles, nextOp.TaskID)+1 ||
-				!ledgerEqualExcept(nextRes.ReviewCycles, prevRes.ReviewCycles, nextOp.TaskID) ||
-				!ledgerEqual(nextRes.DeveloperAttempts, prevRes.DeveloperAttempts) {
-				return fmt.Errorf("state: paid reviewer operation %d must reserve exactly one new review cycle for task %q", nextOp.Seq, nextOp.TaskID)
+			if !ledgerEqual(nextRes.DeveloperAttempts, prevRes.DeveloperAttempts) {
+				return fmt.Errorf("state: paid reviewer operation %d must not change developer attempts", nextOp.Seq)
+			}
+			isReview := nextOp.Kind == OpReview
+			isLead := nextOp.Kind == OpDevelop
+			if isReview {
+				if intOrZero(nextRes.ReviewCycles, nextOp.TaskID) != intOrZero(prevRes.ReviewCycles, nextOp.TaskID)+1 ||
+					!ledgerEqualExcept(nextRes.ReviewCycles, prevRes.ReviewCycles, nextOp.TaskID) ||
+					!ledgerEqual(nextRes.LeadCorrections, prevRes.LeadCorrections) {
+					return fmt.Errorf("state: paid reviewer operation %d must reserve exactly one new review cycle for task %q", nextOp.Seq, nextOp.TaskID)
+				}
+				if nextOp.ReservedCycle != true || nextOp.ReservedLead || nextOp.ReservedAttempt {
+					return fmt.Errorf("state: paid reviewer operation %d has invalid reservation flags", nextOp.Seq)
+				}
+			} else if isLead {
+				if intOrZero(nextRes.LeadCorrections, nextOp.TaskID) != intOrZero(prevRes.LeadCorrections, nextOp.TaskID)+1 ||
+					!ledgerEqualExcept(nextRes.LeadCorrections, prevRes.LeadCorrections, nextOp.TaskID) ||
+					!ledgerEqual(nextRes.ReviewCycles, prevRes.ReviewCycles) {
+					return fmt.Errorf("state: paid lead operation %d must reserve exactly one new lead correction for task %q", nextOp.Seq, nextOp.TaskID)
+				}
+				if nextOp.ReservedLead != true || nextOp.ReservedCycle || nextOp.ReservedAttempt {
+					return fmt.Errorf("state: paid lead operation %d has invalid reservation flags", nextOp.Seq)
+				}
+			} else {
+				// Unpaid-kind reviewer steps must still reserve exactly one
+				// of cycle or lead and leave the other untouched. Paid
+				// verify/publish/git under reviewer role are not used by the
+				// single-task controller but are constrained here. Exactly
+				// one matching task-counter change is allowed; unrelated
+				// task counters must not move.
+				cycleDelta := intOrZero(nextRes.ReviewCycles, nextOp.TaskID) - intOrZero(prevRes.ReviewCycles, nextOp.TaskID)
+				leadDelta := intOrZero(nextRes.LeadCorrections, nextOp.TaskID) - intOrZero(prevRes.LeadCorrections, nextOp.TaskID)
+				if nextOp.ReservedCycle && !nextOp.ReservedLead {
+					if cycleDelta != 1 || leadDelta != 0 {
+						return fmt.Errorf("state: paid reviewer operation %d must reserve exactly one new review cycle for task %q", nextOp.Seq, nextOp.TaskID)
+					}
+					if !ledgerEqualExcept(nextRes.ReviewCycles, prevRes.ReviewCycles, nextOp.TaskID) {
+						return fmt.Errorf("state: paid reviewer operation %d must not change unrelated review cycles", nextOp.Seq)
+					}
+					if !ledgerEqual(nextRes.LeadCorrections, prevRes.LeadCorrections) {
+						return fmt.Errorf("state: paid reviewer operation %d must not change lead corrections", nextOp.Seq)
+					}
+				} else if nextOp.ReservedLead && !nextOp.ReservedCycle {
+					if leadDelta != 1 || cycleDelta != 0 {
+						return fmt.Errorf("state: paid reviewer operation %d must reserve exactly one new lead correction for task %q", nextOp.Seq, nextOp.TaskID)
+					}
+					if !ledgerEqualExcept(nextRes.LeadCorrections, prevRes.LeadCorrections, nextOp.TaskID) {
+						return fmt.Errorf("state: paid reviewer operation %d must not change unrelated lead corrections", nextOp.Seq)
+					}
+					if !ledgerEqual(nextRes.ReviewCycles, prevRes.ReviewCycles) {
+						return fmt.Errorf("state: paid reviewer operation %d must not change review cycles", nextOp.Seq)
+					}
+				} else {
+					return fmt.Errorf("state: paid reviewer operation %d has invalid reservation flags", nextOp.Seq)
+				}
 			}
 		default:
 			return fmt.Errorf("state: paid operation %d requires a known role", nextOp.Seq)
@@ -1115,15 +1172,56 @@ func checkLaunchAllowed(root string, hooks FileHooks) error {
 // PaidIntent records a paid intent together with its reservation so a test
 // or controller can persist both atomically in one snapshot revision.
 func PaidIntent(seq uint64, kind, taskID, role string, allowanceMs int64) *Operation {
-	return &Operation{
+	op := &Operation{
 		Seq:                 seq,
 		Kind:                kind,
 		TaskID:              taskID,
 		Role:                role,
 		Paid:                true,
 		ReservedInvocation:  true,
-		ReservedAttempt:     role == RoleDeveloper,
-		ReservedCycle:       role == RoleReviewer,
+		InFlightAllowanceMs: allowanceMs,
+		State:               OpIntended,
+	}
+	switch role {
+	case RoleDeveloper:
+		op.ReservedAttempt = true
+	case RoleReviewer:
+		if kind == OpDevelop {
+			op.ReservedLead = true
+		} else {
+			op.ReservedCycle = true
+		}
+	}
+	return op
+}
+
+// PaidLeadIntent records a direct technical-lead implementation intent: the
+// reviewer invocation budget is shared with review while the task counter is
+// the separate lead correction ledger.
+func PaidLeadIntent(seq uint64, taskID string, allowanceMs int64) *Operation {
+	return &Operation{
+		Seq:                 seq,
+		Kind:                OpDevelop,
+		TaskID:              taskID,
+		Role:                RoleReviewer,
+		Paid:                true,
+		ReservedInvocation:  true,
+		ReservedLead:        true,
+		InFlightAllowanceMs: allowanceMs,
+		State:               OpIntended,
+	}
+}
+
+// PaidReviewIntent records a structured review intent.
+func PaidReviewIntent(seq uint64, taskID string, allowanceMs int64) *Operation {
+	return &Operation{
+		Seq:                 seq,
+		Kind:                OpReview,
+		TaskID:              taskID,
+		Role:                RoleReviewer,
+		Paid:                true,
+		ReservedInvocation:  true,
+		ReservedCycle:       true,
 		InFlightAllowanceMs: allowanceMs,
 		State:               OpIntended,
 	}

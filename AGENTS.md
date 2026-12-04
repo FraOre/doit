@@ -5,9 +5,9 @@
 doit is a local-first, deterministic CLI orchestrator for autonomous,
 plan-driven software development across AI coding agents.
 
-Its primary goal is to automate the development, testing, review,
-and correction lifecycle while minimizing expensive AI model usage
-and unnecessary human intervention.
+Its primary goal is unattended execution of an approved development plan
+through deterministic orchestration. Reduced inference costs are a
+hypothesis to measure.
 
 ## Engineering Principles
 
@@ -30,13 +30,14 @@ decisions, and code review, not workflow orchestration.
 
 The initial supported agents are:
 
-- Codex: technical leadership, architectural decisions, and review.
-- OpenCode: implementation, testing, debugging, and corrections.
+- Codex handles technical leadership, review and bounded takeover.
+- OpenCode handles initial implementation, testing and ordinary corrections.
 
 Agent integrations must not depend on specific model names.
 Models and reasoning levels must be configurable.
 
-Native agent sessions should be preserved whenever possible.
+Inside a doit run, developer calls start fresh by default and technical
+lead reviews reuse a task-local session. Keep session policy configurable.
 
 Expensive agents must not remain active while another agent
 is executing a task.
@@ -93,6 +94,15 @@ Avoid repeatedly revisiting previously accepted decisions unless
 new evidence demonstrates a concrete problem.
 
 Review and correction cycles must be bounded.
+The developer and technical lead each default to two correction cycles.
+The lead takes over remaining mandatory corrections when the ordinary
+budget is exhausted. Final acceptance requires independent review and
+mandatory quality gates. See [ADR 0002](docs/adr/0002-bounded-review-cycles.md).
+
+Inside a doit run, developers run the minimum targeted tests and
+independent reviewers may run targeted diagnostics. The controller runs
+all mandatory gates after agent exit and confirmed cleanup. A reviewer
+requesting changes supplies a self-contained correction handoff.
 
 When a task cannot be completed within its configured limits,
 preserve its state, report the blocker, and allow independent

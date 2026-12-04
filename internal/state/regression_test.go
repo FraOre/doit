@@ -811,3 +811,141 @@ func TestUnresolvedFenceMatching(t *testing.T) {
 		}
 	})
 }
+
+// Lead reservation atomicity and rejection of unrelated task-counter changes.
+// A paid lead intent must reserve exactly one reviewer invocation and one
+// lead correction for its task while leaving every unrelated counter
+// untouched. The fallback ledger branch for reviewer-role verify/publish/git
+// kinds must enforce exactly one matching counter change and reject any
+// unrelated movement.
+func TestLeadReservationAtomicity(t *testing.T) {
+	root, err := CanonicalRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := CreateRun(root, testApproval(t, root))
+	if err != nil {
+		t.Fatalf("create run: %v", err)
+	}
+	defer w.Close()
+
+	// Correct lead reservation: one reviewer invocation plus one lead
+	// correction for alpha, nothing else moves.
+	ok := w.Snapshot()
+	ok.Revision++
+	ok.CurrentOperation = PaidLeadIntent(1, "alpha", 1000)
+	ok.Reservations.ReviewerInvocations++
+	if ok.Reservations.LeadCorrections == nil {
+		ok.Reservations.LeadCorrections = map[string]int{}
+	}
+	ok.Reservations.LeadCorrections["alpha"]++
+	if err := w.Save(ok); err != nil {
+		t.Fatalf("atomic lead intent plus reservation was rejected: %v", err)
+	}
+
+	// Complete the lead intent so the next intent can advance (fence
+	// requires recorded outcome with confirmed cleanup).
+	res := Result{Version: 1, Seq: 1, RunID: w.RunID(), Kind: OpDevelop, TaskID: "alpha",
+		Passed: true, Cleanup: CleanupConfirmed}
+	if err := w.StoreResult(res); err != nil {
+		t.Fatalf("store lead result: %v", err)
+	}
+	done := w.Snapshot()
+	done.Revision++
+	done.CurrentOperation.State = OpCompleted
+	done.CurrentOperation.Cleanup = CleanupConfirmed
+	done.ResultRefs = []uint64{1}
+	if err := w.Save(done); err != nil {
+		t.Fatalf("complete lead: %v", err)
+	}
+	clear := w.Snapshot()
+	clear.Revision++
+	clear.CurrentOperation = nil
+	if err := w.Save(clear); err != nil {
+		t.Fatalf("clear lead: %v", err)
+	}
+
+	// Unrelated lead counter change must fail: same correct reservation for
+	// alpha plus an extra increment for beta.
+	bad := w.Snapshot()
+	bad.Revision++
+	bad.CurrentOperation = PaidLeadIntent(2, "alpha", 1000)
+	bad.Reservations.ReviewerInvocations++
+	if bad.Reservations.LeadCorrections == nil {
+		bad.Reservations.LeadCorrections = map[string]int{}
+	}
+	bad.Reservations.LeadCorrections["alpha"]++
+	bad.Reservations.LeadCorrections["beta"]++
+	if err := w.Save(bad); err == nil {
+		t.Fatalf("lead intent with unrelated task-counter change was accepted")
+	}
+
+	// Unrelated review-cycle change must fail alongside a correct lead.
+	bad2 := w.Snapshot()
+	bad2.Revision++
+	bad2.CurrentOperation = PaidLeadIntent(2, "alpha", 1000)
+	bad2.Reservations.ReviewerInvocations++
+	if bad2.Reservations.LeadCorrections == nil {
+		bad2.Reservations.LeadCorrections = map[string]int{}
+	}
+	bad2.Reservations.LeadCorrections["alpha"]++
+	if bad2.Reservations.ReviewCycles == nil {
+		bad2.Reservations.ReviewCycles = map[string]int{}
+	}
+	bad2.Reservations.ReviewCycles["alpha"]++
+	if err := w.Save(bad2); err == nil {
+		t.Fatalf("lead intent with unrelated review-cycle change was accepted")
+	}
+
+	// Fallback branch: paid reviewer verify kind must reserve exactly one
+	// review cycle for its task and leave lead corrections untouched.
+	fb := w.Snapshot()
+	fb.Revision++
+	fb.CurrentOperation = &Operation{Seq: 2, Kind: OpVerify, TaskID: "alpha", Role: RoleReviewer, Paid: true, ReservedInvocation: true, ReservedCycle: true, State: OpIntended, InFlightAllowanceMs: 1000}
+	fb.Reservations.ReviewerInvocations++
+	if fb.Reservations.ReviewCycles == nil {
+		fb.Reservations.ReviewCycles = map[string]int{}
+	}
+	fb.Reservations.ReviewCycles["alpha"]++
+	if err := w.Save(fb); err != nil {
+		t.Fatalf("fallback reviewer verify reservation was rejected: %v", err)
+	}
+	// Complete and clear the fallback so the next check starts clean.
+	fbRes := Result{Version: 1, Seq: 2, RunID: w.RunID(), Kind: OpVerify, TaskID: "alpha",
+		Passed: true, Cleanup: CleanupConfirmed}
+	if err := w.StoreResult(fbRes); err != nil {
+		t.Fatalf("store fallback result: %v", err)
+	}
+	fbDone := w.Snapshot()
+	fbDone.Revision++
+	fbDone.CurrentOperation.State = OpCompleted
+	fbDone.CurrentOperation.Cleanup = CleanupConfirmed
+	fbDone.ResultRefs = []uint64{1, 2}
+	if err := w.Save(fbDone); err != nil {
+		t.Fatalf("complete fallback: %v", err)
+	}
+	fbClear := w.Snapshot()
+	fbClear.Revision++
+	fbClear.CurrentOperation = nil
+	if err := w.Save(fbClear); err != nil {
+		t.Fatalf("clear fallback: %v", err)
+	}
+
+	// Fallback must reject unrelated counter movement: correct cycle for
+	// alpha plus an extra lead correction for beta.
+	fbBad := w.Snapshot()
+	fbBad.Revision++
+	fbBad.CurrentOperation = &Operation{Seq: 3, Kind: OpVerify, TaskID: "alpha", Role: RoleReviewer, Paid: true, ReservedInvocation: true, ReservedCycle: true, State: OpIntended, InFlightAllowanceMs: 1000}
+	fbBad.Reservations.ReviewerInvocations++
+	if fbBad.Reservations.ReviewCycles == nil {
+		fbBad.Reservations.ReviewCycles = map[string]int{}
+	}
+	fbBad.Reservations.ReviewCycles["alpha"]++
+	if fbBad.Reservations.LeadCorrections == nil {
+		fbBad.Reservations.LeadCorrections = map[string]int{}
+	}
+	fbBad.Reservations.LeadCorrections["beta"]++
+	if err := w.Save(fbBad); err == nil {
+		t.Fatalf("fallback with unrelated lead-counter change was accepted")
+	}
+}
