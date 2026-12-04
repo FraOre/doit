@@ -146,6 +146,25 @@ state. The canonical native home/store selectors are checked across resume.
   invalid UTF-8 and unexpected nulls are errors. Maximum config size is
   256 KiB. CLI options select inputs and do not silently override run limits.
 
+### MVP-06 correction limits
+
+MVP-06 will use the existing `development_attempts` limit for initial
+implementation plus ordinary corrections. The default of three permits
+two ordinary corrections. MVP-06 will add `technical_lead_corrections` to
+the approved limits with a default of two. Lead correction turns share the
+existing `reviewer_invocations` and `reviewer_tokens` limits with review.
+The `review_cycles` limit still caps review requests. Its default can
+exhaust before all correction cycles are used. Operators exercising the
+full path need enough budget for independent review after corrections.
+
+### MVP-06 session policies
+
+Approved configuration will select fresh or task-local reuse by invocation
+purpose. Developer turns default to fresh sessions, including corrections.
+Technical lead review defaults to task-local reuse. Implementation and
+review sessions are separate even after a policy override. Session policy
+is part of the approval inputs and applies across interruption and resume.
+
 ## Controls, state and exit status
 
 State snapshots are read without taking the writer lock. Controls are
@@ -159,9 +178,10 @@ the remaining limits and restarts the task at a safe gate. Block preserves its
 workspace and allows independent work if there is no shared integrity fault.
 A queued stop takes precedence. Recovery can record stopped without reopening
 the original config and executables when the operator has reconciled child
-processes and the local state can be read safely. A missing native
-session is a task block. A new approved run is the MVP path to start that
-work with a fresh context. Provider or budget pauses follow the rules in the
+processes and the local state can be read safely. A missing native session
+blocks the task when the approved policy requires reuse. A new approved run
+is the MVP path to start that work with a fresh context. Provider or budget
+pauses follow the rules in the
 [workflow contract](IMPLEMENTATION_PLAN.md#execution-contract).
 
 | Exit | Meaning |

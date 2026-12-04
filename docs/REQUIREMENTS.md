@@ -6,8 +6,9 @@ doit is a local-first CLI application that automates the execution
 of an approved software development plan using existing AI coding
 agents.
 
-Its main objective is to reduce manual coordination and expensive
-AI model usage while maintaining software quality and human control.
+Its primary objective is unattended execution of an approved plan through
+deterministic orchestration. Reduced inference cost is a hypothesis to
+measure.
 
 ## 2. User Workflow
 
@@ -71,14 +72,17 @@ The technical lead is responsible for:
 - Clarifying implementation requirements when necessary.
 - Reviewing implementation changes.
 - Identifying blocking defects.
-- Approving completed tasks.
+- Taking over implementation when ordinary corrections are exhausted and
+  mandatory defects remain.
+- Providing independent review evidence for acceptance.
 
 ### 4.2 Developer
 
 The developer is responsible for:
 
-- Implementing approved tasks.
-- Writing and executing tests.
+- Performing initial implementation with the configured economical model.
+- Writing and running the minimum targeted tests needed to implement
+  and validate the changes.
 - Debugging implementation issues.
 - Addressing review findings.
 - Reporting implementation results.
@@ -87,7 +91,12 @@ The developer is responsible for:
 
 Native agent session identifiers must be captured and persisted.
 
-Existing sessions must be resumed whenever appropriate.
+Every developer invocation, including a correction, starts a fresh native
+session by default. Technical lead review reuses its task-local session
+across cycles by default. Session reuse policies must be configurable in
+approved inputs. Explicit resume requires verified native session identity.
+After lead implementation, final acceptance requires a review session that
+did not participate in implementation.
 
 The technical lead must not remain running while the developer
 is working, and vice versa.
@@ -106,9 +115,14 @@ The default execution lifecycle is:
 4. Execute configured verification commands.
 5. Request technical review.
 6. Process the structured review verdict.
-7. Approve the task or request corrections.
-8. Persist the workflow state.
-9. Continue with the next eligible task.
+7. Correct mandatory defects within the developer's ordinary correction
+   budget. If defects remain, have the technical lead take over within a
+   separate correction budget and the remaining execution limits.
+8. Accept only after mandatory verification and independent review of the
+   exact candidate. Preserve the work and block if acceptance is out of
+   reach within the configured budgets.
+9. Persist intent, evidence, and workflow transitions throughout. Continue
+   with the next eligible task when safe.
 
 Tasks with sufficient implementation instructions should not
 require an additional planning invocation before development.
@@ -134,6 +148,11 @@ Only blocking defects may require another correction cycle.
 The review must focus on the approved acceptance criteria and
 technical constraints.
 
+Every `changes_requested` verdict must carry a concise correction handoff
+that a fresh developer session can use. It must identify concrete defects,
+affected files, recommended fixes, preservation constraints, acceptance
+criteria and targeted regression tests.
+
 The orchestrator must not interpret natural-language responses
 to determine workflow transitions.
 
@@ -148,7 +167,9 @@ cycles.
 The following limits must be configurable:
 
 - Maximum review cycles per task.
-- Maximum development attempts per task.
+- Maximum development attempts per task, including initial implementation.
+  The default of three attempts permits two ordinary correction cycles.
+- Maximum technical lead correction cycles per task, with a default of two.
 - Maximum active execution time per task.
 - Maximum active execution time per workflow.
 - Agent and verification subprocess timeouts.
@@ -168,7 +189,8 @@ When a task exceeds its limits, the application must:
 
 Optional improvements must not cause endless review cycles.
 
-Advanced semantic convergence detection is outside the MVP.
+Stagnation detection, adaptive recovery and convergence engines are outside
+the MVP.
 
 A provider quota or authentication pause is resumable within the original
 run limits. A permanent run limit ends or holds execution as specified in
@@ -176,8 +198,11 @@ the [execution contract](IMPLEMENTATION_PLAN.md#execution-contract).
 
 ## 8. Verification
 
-The application must support deterministic verification commands
-defined in the approved development plan.
+The orchestrator must execute the full quality gates defined in the
+approved plan directly after agent exit and confirmed cleanup. No LLM
+invocation is active while gates run. Independent reviewers may run
+targeted diagnostic tests when needed. Acceptance uses the orchestrator's
+gate results.
 
 Examples include:
 
@@ -254,8 +279,9 @@ when to import it into the source repository.
 
 Existing user changes must not be overwritten.
 
-The technical lead should use read-only filesystem access
-where supported.
+Review must use read-only access where supported. The technical lead's
+takeover uses the isolated implementation worktree and a separate session
+from independent review.
 
 The developer must have the permissions required to implement
 the approved task.
@@ -314,6 +340,8 @@ The application must provide an execution report containing:
   active measurements identified after an interruption.
 
 Reports must be available without additional AI inference.
+Preserve usage and timing by invocation and role so future trials can
+compare developer-only, technical-lead-only and hybrid execution.
 
 ## 15. Non-functional Requirements
 
@@ -361,8 +389,8 @@ The workflow must demonstrate:
 - Successful deterministic verification.
 - Recovery after interruption.
 - Safe handling of blocked tasks.
-- Reasonable usage of expensive AI models.
+- Measured invocation counts, usage and execution time.
 - No continuously running supervising AI agent.
 
-Actual productivity and token savings must be measured through
-real-world benchmarks.
+Measure any productivity gains or inference savings through real-world
+benchmarks.

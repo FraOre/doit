@@ -14,8 +14,11 @@ before validating the core workflow.
 
 Establish the Go module, basic CLI and CI. Then implement approved plan
 input, private worktrees, durable intent and bounded execution. The exit
-gate exercises a fake developer, verification, structured review,
-correction and exact-candidate approval. A blocked task preserves its work.
+gate exercises fake developer and lead turns, verification, structured
+review, bounded correction, lead takeover and independent exact-candidate
+approval. It proves fresh-session corrections from self-contained handoffs
+and controller-owned gates between agent calls. A blocked task preserves
+its work.
 
 Tasks MVP-01 through MVP-06.
 

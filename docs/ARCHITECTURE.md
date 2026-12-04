@@ -7,6 +7,9 @@ doit is a deterministic workflow engine implemented in Go.
 It coordinates external AI coding agents through their native CLI
 interfaces.
 
+Its primary objective is unattended execution of an approved development
+plan through deterministic orchestration.
+
 The application does not implement its own language model,
 agent runtime, tool execution framework, or AI provider client.
 
@@ -215,8 +218,9 @@ Unrelated user processes must never be terminated.
 
 ### 4.8 Verification Runner
 
-The verification runner executes user-approved commands from
-the development plan.
+The verification runner executes the full, user-approved gate suite
+directly after agent exit and confirmed cleanup. No LLM invocation is
+active during the suite.
 
 Examples include:
 
@@ -233,8 +237,9 @@ not agent claims.
 The runner records command output, exit status, duration, and
 timeout information.
 
-Ordinary verification failures should return directly to the
-developer without invoking the technical lead.
+Gate failures go directly to the permitted implementer under the
+correction policy. Independent reviewers may run targeted diagnostics
+within the review checkout's isolation and integrity constraints.
 
 Verification commands execute repository code and must therefore
 be treated as trusted only within the approved workspace policy.
@@ -313,6 +318,10 @@ are unavailable.
 
 Quota information obtained from local logs may be stale.
 
+Retain invocation usage and duration by role and phase to support later
+comparison of developer-only, technical-lead-only and hybrid strategies.
+Reduced inference cost is a hypothesis to measure.
+
 ### 4.12 Reporting
 
 Reports are generated deterministically from persisted state.
@@ -337,9 +346,11 @@ Reports should include:
 The technical lead is responsible for architectural decisions
 within the approved plan and implementation review.
 
-It should operate with read-only workspace access where supported.
-
-It must not implement corrections directly.
+Review runs with read-only workspace access where supported. When mandatory
+defects remain after the developer's ordinary correction limit, the
+technical lead takes over implementation in the isolated implementation
+worktree if the remaining limits permit it. Takeover and independent review
+use separate sessions.
 
 It should focus on acceptance criteria, correctness, security,
 regressions, and relevant architectural constraints.
@@ -350,9 +361,9 @@ Optional improvements must not prevent task approval.
 
 The developer is responsible for:
 
-- Implementing task requirements.
+- Implementing the task first using the operator-configured economical model.
 - Writing tests.
-- Running relevant verification commands.
+- Running the minimum targeted tests needed to implement and validate a change.
 - Debugging ordinary failures.
 - Addressing blocking review findings.
 - Reporting implementation outcomes.
@@ -369,11 +380,11 @@ is working.
 The developer must not remain active while the technical lead
 is reviewing.
 
-Native session identifiers are persisted to allow later
-continuation of each conversation.
-
-The session lifecycle across multiple tasks must be evaluated
-during implementation.
+Persist the native identity of each invocation. Default to fresh developer
+sessions, including corrections, and reuse the technical lead's task-local
+review session across review cycles. Configure fresh versus reuse policy
+in approved inputs and verify native identity on resume. The MVP uses
+explicit policies with no automatic rotation or context management.
 
 ## 6. Workflow State Machine
 
@@ -429,7 +440,9 @@ The implementation must define legal transitions explicitly.
 
 ## 7. Review Protocol
 
-The technical lead must return a structured review result.
+Independent review must return a structured verdict for the exact candidate
+that passed the mandatory gates. The controller approves only when both
+conditions hold.
 
 The initial verdicts are:
 
@@ -448,8 +461,10 @@ A review result should include:
 An approved verdict must not contain unresolved blocking
 findings.
 
-A changes_requested verdict must include actionable blocking
-findings.
+A `changes_requested` verdict includes actionable blocking findings and
+a concise correction handoff usable by a fresh developer session. See the
+[agent protocol](AGENT_PROTOCOL.md#review-verdict-json-schema) for fields
+and validation.
 
 A blocked verdict must include the reason execution cannot
 continue.
@@ -461,12 +476,13 @@ The exact JSON Schema will be defined during implementation.
 
 ## 8. Bounded Execution
 
-The MVP does not include an advanced Convergence Engine.
+The controller uses explicit execution limits.
 
-Instead, it uses explicit execution limits:
-
-- Maximum implementation attempts.
+- Maximum developer attempts, with one initial attempt and two ordinary
+  correction cycles by default.
+- Maximum technical lead correction cycles, two by default after takeover.
 - Maximum review cycles.
+- Maximum paid invocations per role.
 - Maximum active task duration.
 - Maximum active workflow duration.
 - Individual subprocess deadlines.
@@ -489,8 +505,11 @@ marks it as blocked.
 The scheduler may then select another independent task when
 safe.
 
-No automatic escalation to a more expensive model is required
-for the initial MVP.
+The controller switches to technical lead corrections once the ordinary
+correction limit is reached with mandatory defects outstanding. The
+remaining invocation, review, duration and usage limits still apply.
+Stagnation detection, adaptive recovery and convergence engines are
+post-MVP work.
 
 ## 9. Recovery
 

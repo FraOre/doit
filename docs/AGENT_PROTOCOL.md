@@ -100,13 +100,20 @@ opencode run --standalone --format json --model PROVIDER/MODEL[#VARIANT]
 
 ## Native session lifecycle
 
-- One session per run, task and role. Start both roles fresh for a new task.
-  Resume the same role for corrections or review within the task. Record
-  native ID, owning role and task, canonical project path, adapter version,
-  launch identity and native store selectors. Keep native transcripts in their
-  existing stores. The developer's stable checkout holds unfinished work.
-  The review path is stable across attempts and re-created from each
-  candidate after the previous invocation is closed.
+- Scope sessions to the run, task and purpose. By default, every developer
+  invocation starts a fresh native session without a resume ID, including
+  corrections. Technical lead review starts fresh for the task and reuses
+  that task-local read-only session across review cycles. When the lead
+  implements, use a separate implementation session with narrowly scoped
+  write access. Final review after takeover uses a review session that took
+  no part in implementation.
+- Keep fresh versus reuse policy operator-configurable in approved inputs.
+  The selected policy controls launch. The implementation checkout retains
+  unfinished work across invocations. The review path remains stable and is
+  re-created from each candidate after the prior invocation has settled.
+  Record the native ID for each invocation, with its role, task, purpose,
+  canonical project path, adapter version, launch identity and native
+  store selectors. Keep transcripts in their existing native stores.
 - A new native ID is recorded as soon as the adapter validates a recognized
   session event. Repeated identical IDs are harmless. Conflicting IDs or
   a returned ID mismatching the explicit resumed ID invalidate the result.
@@ -121,17 +128,24 @@ opencode run --standalone --format json --model PROVIDER/MODEL[#VARIANT]
   continuity could not be established, including when a session falls
   outside the listing. The same operator profile must remain stable during
   the metadata check and invocation.
-- Missing, unreadable or unverifiable sessions block the task with a specific
-  reason. An operator can restore the store/profile before an applicable
-  unfinished recovery or start a new approved run from a chosen checkpoint.
-  A normal run never substitutes a fresh session for a resumed correction.
+- When the approved policy requires resume, a missing, unreadable or
+  unverifiable session blocks the task with a specific reason. An operator
+  can restore the store/profile before an applicable unfinished recovery or
+  start a new approved run from a chosen checkpoint. Use the same identity
+  and continuity checks on a configured resume as on the default review
+  path.
 
 ## Prompts and stream handling
 
-- The first developer turn carries approved instructions, goals, constraints,
-  acceptance criteria and gate lists. Corrections carry the failed command
-  and bounded diagnostics or actionable blocking findings. Review carries
-  the task, previous approved commit, candidate ID, gate evidence and
+- Each developer turn carries the approved task context needed for that
+  invocation. A correction carries the self-contained review handoff, or
+  the failed gate command and bounded diagnostics when a gate failed before
+  review. The handoff and approved inputs must suffice for a fresh session.
+  Developers run the minimum targeted tests needed to implement and
+  validate changes. The controller runs full gates after agent cleanup.
+  Independent reviewers may run targeted diagnostic tests within the review
+  checkout's isolation and integrity constraints. Review carries the task,
+  previous approved commit, candidate ID, gate evidence and
   relevant prior findings. The reviewer can inspect the candidate and Git
   diff locally. A prompt has a 16 KiB UTF-8 ceiling including envelope and
   evidence. Preserve identity, approved requirements and blocking actions
@@ -209,20 +223,36 @@ semantic checks. The provider-facing schema uses a small common subset.
         "required": ["id", "severity", "criterion", "evidence", "action"]
       }
     },
-    "decisions": {"type": "array", "items": {"type": "string"}}
+    "decisions": {"type": "array", "items": {"type": "string"}},
+    "correction_handoff": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "defects": {"type": "string"},
+        "affected_files": {"type": "string"},
+        "recommended_fixes": {"type": "string"},
+        "preservation_constraints": {"type": "string"},
+        "acceptance_criteria": {"type": "string"},
+        "regression_tests": {"type": "string"}
+      },
+      "required": [
+        "defects", "affected_files", "recommended_fixes",
+        "preservation_constraints", "acceptance_criteria", "regression_tests"
+      ]
+    }
   },
   "required": [
     "version", "task_id", "operation_id", "candidate_commit", "verdict",
-    "summary", "block_reason", "findings", "decisions"
+    "summary", "block_reason", "findings", "decisions", "correction_handoff"
   ]
 }
 ```
 
 | Verdict | Additional validation |
 | --- | --- |
-| `approved` | Zero blocking findings and an empty block reason. |
-| `changes_requested` | At least one blocking finding with concrete evidence and actionable correction, and an empty block reason. |
-| `blocked` | A nonblank owner-level or external impediment in block reason. Brief findings can supplement it. |
+| `approved` | Zero blocking findings, an empty block reason, and empty handoff fields. |
+| `changes_requested` | At least one blocking finding with concrete evidence and actionable correction, an empty block reason, and all six handoff fields nonblank. |
+| `blocked` | A nonblank owner-level or external impediment in block reason and empty handoff fields. Brief findings can supplement it. |
 
 Bind exact task, operation and commit values to the active review intent.
 Require a nonblank summary, stable unique finding IDs, nonblank evidence and
@@ -234,6 +264,16 @@ consistent with the verdict. Reject duplicate keys, trailing values, nulls,
 whitespace-only required strings and any invalid field types at every depth.
 Optional findings are recorded but excluded from correction prompts.
 Decisions are report data and never change approved inputs or gate rules.
+
+The correction handoff must be concise and self-contained. Describe each
+concrete blocking defect, affected repository-relative files, recommended
+fixes, behavior and constraints to preserve, acceptance criteria for the
+correction, and targeted regression tests. Limit each field to 1 KiB within
+the existing verdict size limit. Persist the validated handoff as verdict
+evidence before advancing. Preserve all required handoff fields in the
+bounded correction prompt ahead of optional diagnostic excerpts. Treat an
+absent or incomplete handoff as a malformed verdict under the existing
+bounded review retry rules.
 
 [JSON Schema core](https://json-schema.org/draft/2020-12/json-schema-core) ·
 [JSON Schema validation vocabulary](https://json-schema.org/draft/2020-12/json-schema-validation)

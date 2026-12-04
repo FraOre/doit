@@ -14,19 +14,17 @@ filesystem checks or rewriting Git metadata is outside the MVP scope.
 Operators who need that boundary can supply stronger isolation, as
 described in [ADR 0003](adr/0003-private-checkpoints-and-conservative-recovery.md).
 
-## Ordinary correction limit and technical recovery
+## Orchestration strategy evaluation
 
-Owner-approved requirements for consideration during MVP-06.
+The owner approved the fixed developer-to-technical-lead handoff for
+MVP-06. Each role defaults to two correction cycles and final acceptance
+requires independent review and mandatory gates. The active policy is
+recorded in [ADR 0002](adr/0002-bounded-review-cycles.md).
 
-- Provide a configurable ordinary correction limit with a default of five
-  cycles.
-- Reaching the ordinary correction limit should trigger a bounded technical
-  recovery decision. Blocking is one possible outcome of that decision.
-- Potential recovery strategies include direct implementation by the
-  technical lead, an alternative implementation approach, acceptance with
-  explicitly recorded non-blocking technical debt, and blocking when
-  genuinely necessary.
-- Mandatory quality gates, essential acceptance criteria and security
-  guarantees must never be waived automatically.
-- Recovery attempts must remain bounded and subject to the overall execution
-  budget.
+Defer comparative trials of developer-only, technical-lead-only and hybrid
+strategies. Preserve usage and timing evidence in the meantime. Defer
+stagnation detection, adaptive recovery algorithms and convergence engines
+until real workflow evidence justifies revisiting them.
+
+The MVP uses explicit session reuse policies. Defer automated session
+rotation and sophisticated context management.

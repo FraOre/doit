@@ -18,6 +18,15 @@ budgets, capability-based native compatibility, an early supervised native
 smoke, and standard Go subprocess primitives with minimal platform-specific
 cleanup handling.
 
+After MVP-05 acceptance, the owner approved the bounded lead takeover in
+[ADR 0002](adr/0002-bounded-review-cycles.md). The lead reviews gated
+developer candidates and takes over remaining mandatory corrections once
+the ordinary budget is exhausted. Lead-authored candidates require
+independent review. The updated policy defaults to fresh developer turns
+with self-contained correction handoffs and a reused task-local review
+session. The controller runs all mandatory gates after agent cleanup.
+The evidence below records the original design review.
+
 ## Review basis
 
 Reviewed the complete documentation at `469c9e9`, including README, AGENTS, CHANGELOG,
@@ -58,7 +67,7 @@ Fixtures should label recorded observations and explicitly synthetic cases.
 | Blocking | The CLI can run locally approved commands using mutable wrappers and profiles. A worktree shares Git metadata with its parent repository and cannot contain arbitrary code or permission changes. | Use a private Git store, trusted commands/profiles, per-child environment, owner-authorized exact inputs, and explicit native sandbox settings. Repository code still runs with the operator's ambient privileges. |
 | Blocking | Requirements §9 promises resume without replaying approved tasks. Native session IDs alone provide neither verified continuity nor protection against a different local profile or mutable working directory. | Scope sessions by run, task and role. Check profile identity, same role path and exact session ID. Persist the ID on first observation. Pause or block rather than silently buying a new context. |
 | Blocking | Roadmap places persistence after multi-task execution. That permits an early interface to publish or entrust real side effects before there is an intent record. | Put durable intent, private workspaces and safe checkpoint promotion into the first fake-agent slice. Use a disposable repository for the supervised native experiment. Add recovery controls and validate workspace safety before enabling unattended native execution. |
-| Improvement | The lead's responsibility for clarifications could imply an automatic planning turn before every development turn, and a session shared across tasks can accumulate unrelated history. | The approved task supplies instructions. Use one task-local native session per role, and pass only bounded, relevant evidence. A genuine plan-level ambiguity becomes a human blocker. |
+| Improvement | The lead's responsibility for clarifications could imply an automatic planning turn before every development turn, and a session shared across tasks can accumulate unrelated history. | The approved task supplies instructions. Scope native sessions to the task and pass only bounded, relevant evidence. A genuine plan-level ambiguity becomes a human blocker. |
 | Improvement | A malformed output line, pipes held by a descendant, a credential prompt, unavailable quota, or a failed verification could otherwise stall progress indefinitely. | Set hard deadlines, cap payloads, validate terminal events, use noninteractive permissions, fail closed for uncertainty, and surface terminal reasons without model calls. |
 
 ## Documented decisions
@@ -97,13 +106,14 @@ Fixtures should label recorded observations and explicitly synthetic cases.
   compatibility target is a complete local Git repository on a local disk.
 - **Scope pressure.** The state machine, one filesystem writer and bounded
   subprocesses cover the approved lifecycle. A daemon, workflow service,
-  database, parallel workers, semantic convergence and model escalation would
-  increase integration cost without improving this first slice.
+  database, parallel workers, semantic convergence and adaptive model
+  selection would increase integration cost for this first slice.
 
 ## Approved delivery order
 
 First prove one fake-agent task through implementation, verification, rejected
-review, correction and private approval. Connect both native adapters and add
+review, bounded corrections, lead takeover, and independent private approval.
+Connect both native adapters and add
 the supervised disposable smoke as soon as that path is available. Then
 prove dependency ordering, blocked branch isolation and controlled recovery
 before enabling public unattended native execution. Finish usage, reporting

@@ -483,14 +483,19 @@ func TestAtomicState(t *testing.T) {
 
 	// Generation, active time, in-flight allowance and unresolved execution
 	// survive reopening the state.
-	op5 := &Operation{Seq: 5, Kind: OpVerify, TaskID: "alpha", State: OpStarted,
-		InFlightAllowanceMs: 60000, PID: 12345, SessionID: "sess-verify-1"}
+	op5 := &Operation{Seq: 5, Kind: OpVerify, TaskID: "alpha", State: OpIntended,
+		InFlightAllowanceMs: 60000}
 	mustSave(t, w, func(s *Snapshot) {
 		s.Generation = 7
 		s.RunActiveMs = 120000
 		s.RunActiveIncomplete = true
 		s.UncertainBudgetMs = 9000
 		s.CurrentOperation = op5
+	})
+	mustSave(t, w, func(s *Snapshot) {
+		s.CurrentOperation.State = OpStarted
+		s.CurrentOperation.PID = 12345
+		s.CurrentOperation.SessionID = "sess-verify-1"
 	})
 	if err := w.Close(); err != nil {
 		t.Fatalf("close writer: %v", err)

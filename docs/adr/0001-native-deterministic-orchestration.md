@@ -6,12 +6,16 @@ Accepted as the initial architectural direction.
 
 ## Context
 
-The project aims to coordinate multiple AI coding agents while
-minimizing expensive model usage and manual intervention.
+The project aims to execute an approved development plan unattended
+through deterministic orchestration. Reduced inference cost from using
+multiple models is a hypothesis to measure.
 
 An expensive model can perform technical planning and review,
 while a less expensive model performs implementation and
 ordinary debugging.
+
+[ADR 0002](0002-bounded-review-cycles.md) defines when the lead takes over
+implementation and how independent acceptance works.
 
 The supervising model must not remain active while the
 implementation model is working.
@@ -34,8 +38,9 @@ Integrate existing coding agents through native CLI subprocesses.
 
 The initial integrations are Codex and OpenCode.
 
-Persist native agent session identifiers and resume existing
-sessions when appropriate.
+Persist native agent session identifiers for each invocation. Apply the
+explicit session defaults and configurable reuse rules in
+[ADR 0002](0002-bounded-review-cycles.md).
 
 Do not introduce a third AI model for orchestration.
 

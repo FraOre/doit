@@ -43,12 +43,15 @@ func (h FileHooks) withDefaults() FileHooks {
 // durable. It uses the injected SyncDir hook so tests can fail and spy on
 // every required synchronization.
 func syncDir(path string, hooks FileHooks) error {
-	h := hooks.withDefaults()
 	f, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("state: cannot open directory for sync: %w", err)
 	}
-	syncErr := h.SyncDir(f)
+	return syncAndCloseDir(f, hooks)
+}
+
+func syncAndCloseDir(f *os.File, hooks FileHooks) error {
+	syncErr := hooks.withDefaults().SyncDir(f)
 	closeErr := f.Close()
 	if syncErr != nil {
 		return fmt.Errorf("state: cannot sync directory: %w", syncErr)

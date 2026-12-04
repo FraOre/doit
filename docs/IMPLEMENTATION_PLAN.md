@@ -6,6 +6,9 @@ The owner decisions and their rationale are in the
 interfaces are the [plan format](PLAN_FORMAT.md), [CLI and configuration](CLI_SPECIFICATION.md)
 and [agent protocol](AGENT_PROTOCOL.md).
 
+The primary objective is unattended execution of an approved plan. See
+[ADR 0002](adr/0002-bounded-review-cycles.md) for the correction policy.
+
 ## Execution contract
 
 ### Ordering and limits
@@ -38,14 +41,27 @@ time. Time spent waiting for recovery stays outside both clocks. Report
 measured active time and total elapsed wall-clock time, using UTC timestamps
 for elapsed time. Wall-clock changes cannot reset active budgets.
 
-Before any paid spawn, atomically reserve a role invocation and either a
-developer attempt or review cycle. Initial implementation and every
-correction consume an attempt. Every review request, including retries with
-malformed output, consumes a review cycle. Count a reservation conservatively
-across a crash or launch failure. Metadata lookups and gate commands consume
-time but no paid reservation. Run the entire ordered verification suite after
-each new candidate. Stop at the first failed gate. If no configured limits
+Before any paid spawn, atomically persist intent and reserve a role
+invocation and the applicable task counter. Initial implementation and
+ordinary corrections consume developer attempts. Lead implementation
+corrections consume a separate lead correction counter and the existing
+technical lead invocation budget shared with review. Every review request,
+including independent acceptance and malformed-output retries, consumes a
+review cycle and a technical lead invocation. Count a reservation
+conservatively across a crash or launch failure. Metadata lookups and gate
+commands consume time but no paid reservation. After agent exit and
+confirmed cleanup, the controller directly runs the entire ordered quality
+gate suite for each new candidate with no LLM invocation active.
+Stop at the first failed gate. If no configured limits
 allow a path to completion, block before buying an additional turn.
+
+Start with the configured economical developer. The default of three
+development attempts allows one initial implementation and two ordinary
+corrections. If mandatory defects remain when ordinary attempts run out,
+switch once to direct implementation by the technical lead. Allow two
+lead corrections by default and let the operator configure both limits.
+Existing review, invocation, usage and duration limits may stop the path
+earlier. Preserve the selected implementation role across interruptions.
 
 A per-role invocation limit is hard at launch. Token limits are optional
 post-observation limits. Before the next paid turn, pause if a configured
@@ -67,14 +83,14 @@ process, verification and publication progress within a phase.
 | From | Condition | Next action |
 | --- | --- | --- |
 | pending | First eligible task and remaining limits | Persist task base and workspace intent. Prepare workspace and enter implementing. |
-| implementing / correcting | Developer is ready, process cleanup was confirmed and worktree passes integrity checks | Seal a candidate and enter verifying. |
-| implementing / correcting | Safely settled command or process failure, or invalid developer payload under an established native protocol | Enter correcting with compact diagnostics if there is a path within remaining limits. Otherwise block. |
+| implementing / correcting | Implementer is ready, process cleanup was confirmed and worktree passes integrity checks | Seal a candidate and enter verifying. |
+| implementing / correcting | Safely settled command or process failure, or invalid implementation payload under an established native protocol | Apply the correction policy with compact diagnostics. Block if no path remains. |
 | verifying | Entire suite passed on the candidate and checkout is unchanged | Persist results and enter reviewing on the same candidate. |
-| verifying | A gate failed or timed out with process cleanup confirmed, or the scratch tree drifted | Enter correcting with that failure if another attempt and review are possible. Otherwise block. |
-| reviewing | Valid `approved` for current candidate and approval invariants hold | Persist publication intent, advance the approved ref and record approved. |
-| reviewing | Valid `changes_requested` | Enter correcting with only blocking findings if another attempt and review are possible. Otherwise block. |
+| verifying | A gate failed or timed out with process cleanup confirmed, or the scratch tree drifted | Apply the correction policy with the failure evidence when another correction and review are possible. Otherwise block. |
+| reviewing | Independent `approved` verdict for the exact candidate with passing mandatory gates and valid approval invariants | Persist publication intent, advance the approved ref and record approved. |
+| reviewing | Valid `changes_requested` with a complete correction handoff | Persist the handoff and apply the correction policy when another correction and review are possible. Otherwise block. |
 | reviewing | Safely settled retryable invocation failure, or invalid verdict under an established native protocol | Retry review on the same candidate if a review cycle remains. Otherwise block. |
-| any active | Valid owner impediment, missing session, or exhausted task budget | Persist blocked with a stable reason and workspace path. |
+| any active | Valid owner impediment, missing required resume session, or exhausted task budget | Persist blocked with a stable reason and workspace path. |
 | any active | Shared quota, authentication challenge or insufficient token telemetry | Pause the run. Resume from the stored phase where possible, with limits enforced. |
 | any active | Incompatible mandatory native CLI capability or protocol | Hold the run with a compatibility error and launch no further agent. |
 | any active | Unknown exit or external effects, ambiguous ref or state | Pause and record an integrity hold. Never start the other role while cleanup is uncertain. |
@@ -87,6 +103,22 @@ task and ends the run with a run-level reason. A permanent token budget
 pause becomes actionable by starting a new run under approved inputs.
 Failures in private Git setup that occur before any side effects can be
 reported as `failed`. Side effects with uncertain integrity take the hold path.
+
+Start every developer invocation fresh by default, including corrections.
+Reuse the lead's task-local review session by default and keep the session
+policies configurable in approved inputs. Verify native identity whenever
+the chosen policy requires resume. Review uses a clean, read-only checkout.
+For lead-authored work, request final acceptance in an independent review
+session with no role in implementation. Apply the same binding and gate
+checks before publication on both paths.
+
+Give each developer attempt the approved task context it needs to work
+from a fresh session. A gate failure supplies its command and bounded
+diagnostics. Every `changes_requested` verdict supplies a self-contained
+handoff with concrete defects, affected files, recommended fixes,
+preservation constraints, acceptance criteria and targeted regression tests.
+Developers run only necessary targeted tests. Independent reviewers may
+run targeted diagnostics within checkout and integrity constraints.
 
 The run statuses are `created`, `running`, `paused`, `completed`,
 `completed_with_blocked_tasks`, `failed` and `stopped`. Start implements
@@ -199,9 +231,10 @@ process has settled and the approved ref and task isolation still hold.
   Workspace creation can be reconciled only when owned paths and Git
   metadata match the recorded intent. Unknown managed process execution
   always fences spawning until operator reconciliation.
-- `resume --recover retry` reconciles an uncertain developer phase by
-  preserving and rechecking the developer worktree, then spending a new
-  developer attempt as a correction. For uncertain verification, rebuild
+- `resume --recover retry` reconciles an uncertain implementation phase by
+  preserving and rechecking the implementation worktree, then spending a new
+  attempt under the persisted correction policy and remaining limits.
+  For uncertain verification, rebuild
   a fresh verification checkout from the candidate and restart all gates.
   For uncertain review, re-establish verification of the same candidate
   and spend a new review cycle. `--recover block` preserves task evidence
@@ -227,11 +260,13 @@ module baseline. CI uses the latest patch of the baseline and a second job
 on the latest supported line. The Go and Git compatibility minima are checked
 on macOS and Linux before release. [Go release policy](https://go.dev/doc/devel/release)
 
-For each task, the scope below is the implementation handoff to OpenCode.
-Use Muse Spark 1.3 Contributor via an operator-configured provider model ID.
-The developer owns implementation, fixtures, tests and ordinary debugging.
-Provide Codex Sol with the task contract, exact diff and gate evidence for
-meaningful checkpoint review, with reasoning set in the local profile.
+For each task, the scope below is the implementation handoff. The
+operator-configured developer owns initial implementation, fixtures, tests
+and ordinary corrections. Give the technical lead the task contract, exact
+diff and gate evidence for review. The lead directly corrects mandatory
+defects that remain at the ordinary correction limit. Final acceptance
+requires independent review and mandatory verification. Keep model
+identities and reasoning configurable in the operator profiles.
 Routine work earns no separate planning call. Route blocking specification
 ambiguities to the owner with a short written decision request. Use a focused
 branch and Conventional Commits after authorization. The owner can review
@@ -258,11 +293,11 @@ working files. No routine job needs account credentials.
 
 ## Milestone 1 — Prove a one-task autonomous loop
 
-**Exit gate** `go test ./... -run TestSingleTaskLoop` runs an actual fake
-developer subprocess, a verification command, fake rejection, correction,
-reverification and exact-candidate approval. A terminal block scenario
-preserves unfinished work. This slice is exercised through the CLI test
-harness using internal fake adapters built for tests.
+**Exit gate** `go test ./... -run TestSingleTaskLoop` runs fake developer
+and lead subprocesses, verification, structured rejection, ordinary
+correction, lead takeover and independent exact-candidate approval.
+A terminal block scenario preserves unfinished work. The CLI test harness
+uses internal fake adapters.
 
 ### MVP-01 — Bootstrap and reconcile the project
 
@@ -355,23 +390,32 @@ harness using internal fake adapters built for tests.
   Depends on MVP-02 through MVP-05.
 - **Scope and deliverables** Implement the deterministic controller, fake
   adapter harness, strict developer/review payload validators, gate runner,
-  active time budgets, bounded corrections and guarded publication. Drive
+  active time budgets, bounded developer and lead corrections, independent
+  final review and guarded publication. Include correction handoff validation
+  and explicit configurable session policies. Extend approved configuration
+  and durable reservation accounting for the separate lead correction
+  limit. Follow the [MVP-06 handoff](MVP-06_HANDOFF.md). Drive
   the start path from approved inputs through an internal test entrypoint.
-- **Constraints** Reject multiple tasks explicitly in this slice. No live
-  adapter is necessary. A failed gate does not buy a Codex call.
+- **Constraints** Reject multiple tasks explicitly in this slice. Use fake
+  adapters. A failed gate skips review. Keep phase decisions deterministic
+  and preserve invocation limits and recovery guarantees.
 - **Acceptance and tests** `TestSingleTaskLoop` covers correction after
   gate failure and review rejection, approval with optional findings, wrong
-  commit and malformed verdict retries, no-change approval, terminal bounds
-  and preservation of failed work. Assert sequential invocations and that
-  each subprocess gets the shortest remaining applicable deadline.
+  commit and malformed verdict retries, no-change approval, takeover at the
+  ordinary correction limit, independent review after takeover and
+  preservation of failed work at exhausted limits. Exercise fresh developer
+  corrections using a complete handoff, lead review reuse, missing handoff
+  rejection and the configured session override. Assert agent-free gates
+  and the shortest applicable deadline for each subprocess.
 - **Verification and done** Run `go test ./... -run TestSingleTaskLoop`.
   The printed approved checkpoint and verified/reviewed commit are identical.
 
 ## Milestone 2 — Connect and validate the native CLIs
 
 **Exit gate** `go test ./... -run TestNativeAdapterFlow` executes the complete
-loop against fake executables speaking native formats, with fresh and resumed
-sessions for both roles. As soon as MVP-12 lands, run the disposable native
+loop against fake executables speaking native formats, with fresh developer
+turns and resumed review by default, plus configured alternatives.
+As soon as MVP-12 lands, run the disposable native
 smoke upon explicit owner authorization. Record the observed results or the
 pending authorization. Keep native execution inside the supervised harness
 until the recovery and workspace safety gates pass.
@@ -391,20 +435,25 @@ until the recovery and workspace safety gates pass.
   conflicting IDs, permission and nonzero outcomes, malformed or oversized
   events and missing usage tail. Use recorded or labeled synthetic fixtures.
 - **Verification and done** Run `go test ./... -run TestOpenCodeAdapter`.
-  A fake executable demonstrates a resumed correction under the same profile.
+  A fake executable demonstrates a fresh correction and an explicitly
+  configured resume under the same profile.
 
-### MVP-11 — Implement read-only Codex review
+### MVP-11 — Implement Codex review and bounded lead corrections
 
-- **Objective and dependencies** Normalize supported Codex review turns.
+- **Objective and dependencies** Normalize supported Codex lead turns.
   Depends on MVP-03 and MVP-06.
 - **Scope and deliverables** Build no-daemon fresh/resume argv, fixed
-  read-only overrides, embedded verdict schema, last-message artifact,
-  native thread capture and strict terminal checks.
+  read-only review overrides, embedded schemas, last-message artifact,
+  native thread capture and strict terminal checks. Bind lead correction
+  turns to the isolated implementation worktree using narrowly scoped
+  write permissions. Keep the independent review session separate.
 - **Constraints** Use stdin prompts and private bounded output. Exact IDs,
   model and reasoning must be honored. Unknown prose cannot approve.
 - **Acceptance and tests** `TestCodexAdapter` covers fresh/resume flag
   placement, schema consistency, session mismatches, bad terminal events,
   stale/symlink final output, nonzero exit, revision binding and typed quota.
+  Assert worktree permissions and session separation for lead corrections
+  and independent review.
 - **Verification and done** Run `go test ./... -run TestCodexAdapter`.
   Fresh and resumed fake turns produce identical normalized verdict semantics.
 
@@ -428,8 +477,9 @@ until the recovery and workspace safety gates pass.
   The budget is an upper bound and the experiment has no automatic rerun.
 - **Acceptance and tests** `TestNativeAdapterFlow` covers an unknown
   compatible version, a missing mandatory capability, incompatible native
-  output, exact budgeted invocations, sequential handoffs, same-session
-  corrections for both roles and drift before inference. Verify that
+  output, exact budgeted invocations, sequential handoffs, fresh developer
+  corrections, review continuity, configurable reuse, and drift before
+  inference. Verify that
   default test runs skip the native experiment and the opt-in harness
   refuses a non-disposable target and enforces the fixed limits.
 - **Verification and done** Run `go test ./... -run TestNativeAdapterFlow`.
@@ -507,6 +557,8 @@ validates remaining integration gaps after the recovery and workspace gates.
 - **Scope and deliverables** Persist a per-role usage ledger and baseline
   cursors, counters by scope, unknown coverage and provider quota
   observations. Enforce shared invocation and configured token policies.
+  Retain per-invocation usage and timing by phase and role for later strategy
+  comparison.
 - **Constraints** Do not double-count cache or reasoning, or infer exact
   billing. Token budgets gate the next paid turn after observation.
 - **Acceptance and tests** `TestUsageBudget` covers cumulative resume,

@@ -150,21 +150,30 @@ func mkdirAllDurable(path string, perm os.FileMode, hooks FileHooks) (err error)
 	}()
 	for _, comp := range tail {
 		child := filepath.Join(cur, comp)
+		// Obtain a sync handle before publishing an entry. A cooperating
+		// creator cannot leave an unsynced child in a traversal-only parent.
+		parentFile, err := os.Open(cur)
+		if err != nil {
+			return fmt.Errorf("state: cannot open parent directory %s: %w", cur, err)
+		}
 		if merr := os.Mkdir(child, perm); merr != nil {
 			if os.IsExist(merr) {
 				if fi, serr := os.Stat(child); serr != nil || !fi.IsDir() {
+					parentFile.Close()
 					return fmt.Errorf("state: path component %s is not a directory", child)
 				}
 			} else {
+				parentFile.Close()
 				return fmt.Errorf("state: cannot create directory %s: %w", child, merr)
 			}
 		} else {
+			created = append(created, child)
 			if cerr := os.Chmod(child, perm); cerr != nil {
+				parentFile.Close()
 				return fmt.Errorf("state: cannot secure directory %s: %w", child, cerr)
 			}
-			created = append(created, child)
 		}
-		if serr := syncDir(cur, hooks); serr != nil {
+		if serr := syncAndCloseDir(parentFile, hooks); serr != nil {
 			return fmt.Errorf("state: cannot synchronize parent directory %s: %w", cur, serr)
 		}
 		cur = child
@@ -182,16 +191,21 @@ func CreateRun(root string, appr Approval) (*Writer, error) {
 	return CreateRunWithHooks(root, appr, defaultHooks())
 }
 
-// syncChainToRoot synchronizes a directory and every ancestor up to the
-// filesystem root. After acquiring the state-root lock, the winner must
-// establish durability for entries a racing creator may have left
-// unsynchronized: a creator paused at a parent sync leaves a complete but
-// partially unsynchronized chain that a second creator would otherwise
-// inherit without ever synchronizing.
-func syncChainToRoot(path string, hooks FileHooks) error {
+// syncRootAncestors establishes durability for entries a concurrent creator
+// may have installed. A traversal-only ancestor is a pre-existing boundary:
+// mkdirAllDurable opens the parent before creating a child, and creates
+// directories readable by the owner. The state root itself must be readable.
+func syncRootAncestors(path string, hooks FileHooks) error {
 	cur := filepath.Clean(path)
-	for i := 0; i < 1024; i++ {
-		if err := syncDir(cur, hooks); err != nil {
+	for {
+		f, err := os.Open(cur)
+		if err != nil {
+			if cur != path && errors.Is(err, os.ErrPermission) {
+				return nil
+			}
+			return fmt.Errorf("state: cannot open directory %s for sync: %w", cur, err)
+		}
+		if err := syncAndCloseDir(f, hooks); err != nil {
 			return fmt.Errorf("state: cannot synchronize directory %s: %w", cur, err)
 		}
 		parent := filepath.Dir(cur)
@@ -200,7 +214,6 @@ func syncChainToRoot(path string, hooks FileHooks) error {
 		}
 		cur = parent
 	}
-	return fmt.Errorf("state: ancestor chain too deep for %s", path)
 }
 
 // CreateRunWithHooks is CreateRun with injectable durability behavior for
@@ -239,9 +252,8 @@ func CreateRunWithHooks(root string, appr Approval, hooks FileHooks) (*Writer, e
 	}
 	w := &Writer{root: canon, runID: runID, lock: lockF, Hooks: hooks.withDefaults(), confirmed: map[uint64]bool{}}
 	// Phase 2 (serialized by the lock): the winner establishes durability
-	// for the whole ancestor chain, including entries a racing creator may
-	// have created without synchronizing, before becoming usable.
-	if err := syncChainToRoot(canon, w.Hooks); err != nil {
+	// for ancestor entries a racing creator may have installed.
+	if err := syncRootAncestors(canon, w.Hooks); err != nil {
 		w.closeLock()
 		return nil, err
 	}
@@ -251,7 +263,7 @@ func CreateRunWithHooks(root string, appr Approval, hooks FileHooks) (*Writer, e
 		w.closeLock()
 	}
 	if _, err := os.Lstat(runDir); err == nil {
-		cleanup()
+		w.closeLock()
 		return nil, fmt.Errorf("state: run directory already exists")
 	}
 	if err := mkdirAllDurable(runDir, 0o700, hooks); err != nil {
@@ -741,6 +753,15 @@ func checkReservationAdvance(prevRes, nextRes Reservations, prevOp, nextOp *Oper
 // intent or by the matching durable evidence. A completed operation must
 // reference its own result in the same snapshot.
 func checkOperationAdvance(root, runID string, prevOp, nextOp *Operation, refs []uint64) error {
+	if isNewIntent(prevOp, nextOp) && nextOp.State != OpIntended {
+		return fmt.Errorf("state: new operation %d must begin as intended", nextOp.Seq)
+	}
+	if prevOp != nil && nextOp != nil && prevOp.Seq == nextOp.Seq {
+		if (prevOp.State == OpStarted && nextOp.State == OpIntended) ||
+			(prevOp.State == OpCompleted && nextOp.State != OpCompleted) {
+			return fmt.Errorf("state: operation %d cannot move from %s back to %s", prevOp.Seq, prevOp.State, nextOp.State)
+		}
+	}
 	refSet := map[uint64]bool{}
 	for _, r := range refs {
 		refSet[r] = true
@@ -841,8 +862,9 @@ func checkCompletionPreservation(root, runID string, prevOp, nextOp *Operation) 
 // approval inputs and creation time are immutable; a new paid intent
 // atomically reserves exactly one matching invocation and attempt or cycle
 // while every other update leaves the ledger untouched; same-sequence
-// updates retain the operation's reservation and binding; completing an
-// operation preserves the cleanup status recorded in its matching result
+// updates retain the operation's reservation and binding and cannot move
+// backward in its lifecycle. Completing an operation preserves the cleanup
+// status recorded in its matching result
 // artifact; clearing or replacing an operation requires the referenced
 // outcome to match the persisted intent with confirmed cleanup on either
 // side; every referenced result must already be installed with confirmed
@@ -1036,12 +1058,24 @@ func RequireResult(snap Snapshot, seq uint64) error {
 	return nil
 }
 
-// CheckLaunchAllowed scans every run under the state root and refuses new
-// work when any run carries unresolved execution or unreadable state. It
-// takes no lock so readers and a fresh controller can inspect the fence.
-// Process liveness is never consulted: a stored PID alone authorizes
-// nothing.
+// CheckLaunchAllowed checks the root-wide execution fence using the writer's
+// exclusive ownership. A visibility-only reconciliation from any run is
+// insufficient until its snapshot directory is synced.
+func (w *Writer) CheckLaunchAllowed() error {
+	if !w.Durable() {
+		return fmt.Errorf("state: writer has no durable execution ownership: %w", ErrFenced)
+	}
+	return checkLaunchAllowed(w.root, w.Hooks)
+}
+
+// CheckLaunchAllowed checks the root-wide fence without acquiring a lock.
+// A caller authorizing execution must already hold the writer lock. Use
+// Load for lock-free inspection without synchronizing snapshot directories.
 func CheckLaunchAllowed(root string) error {
+	return checkLaunchAllowed(root, defaultHooks())
+}
+
+func checkLaunchAllowed(root string, hooks FileHooks) error {
 	canon, err := CanonicalRoot(root)
 	if err != nil {
 		return err
@@ -1067,6 +1101,12 @@ func CheckLaunchAllowed(root string) error {
 		}
 		if snap.HasUnresolvedExecution() {
 			return fmt.Errorf("state: run %s has unresolved execution: %w", e.Name(), ErrFenced)
+		}
+		// A previous writer may have released the lock after a failed
+		// post-rename sync. Establish durability before trusting the
+		// visible snapshot that lifts the fence, even for another run.
+		if err := syncDir(RunDir(canon, e.Name()), hooks); err != nil {
+			return fmt.Errorf("state: cannot establish run %s snapshot durability: %w: %w", e.Name(), err, ErrFenced)
 		}
 	}
 	return nil
