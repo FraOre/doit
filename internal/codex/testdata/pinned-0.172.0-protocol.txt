@@ -1,0 +1,91 @@
+Codex 0.172.0 adapter provenance (synthetic fixtures, native behavior modeled)
+
+Compatibility baseline: Codex CLI 0.172.0 as observed in ADR 0001.
+Command path under test: `codex` (operator entry executable plus approved
+wrapper args; tests use a fake executable at a temp path).
+
+Pinned upstream sources (checked November 2026; `main` mirrors the
+rust-v0.172.0 release for the files below; release tag `rust-v0.172.0`
+published 2026-11-24):
+
+- Event shapes (`thread.started`, `turn.started`, `turn.completed`,
+  `turn.failed`, `item.*`, `error`) and `Usage` fields
+  (`input_tokens`, `cached_input_tokens`, `cache_write_input_tokens`,
+  `output_tokens`, `reasoning_output_tokens`):
+  https://github.com/openai/codex/blob/main/codex-rs/exec/src/exec_events.rs
+  (ThreadEvent enum, ThreadStartedEvent, TurnCompletedEvent/Usage,
+  ThreadErrorEvent; `#[serde(tag = "type")]` with renames
+  `thread.started`, `turn.started`, `turn.completed`, `turn.failed`,
+  `error`). All native JSONL fixtures below are synthetic and labeled;
+  they model exactly these shapes and no invented fields.
+- Fresh/resumed argv placement (`codex exec`, `codex exec resume SESSION_ID`),
+  `--json`, `--output-schema FILE`, `--output-last-message FILE`, `-` stdin
+  prompt, `--model`, `-c/--config` overrides, `--strict-config`:
+  https://github.com/openai/codex/blob/main/codex-rs/exec/src/cli.rs
+  (Cli: `output_schema`, `json`, `last_message_file`, prompt `-` from stdin;
+  ResumeArgs/ForkArgs: `SESSION_ID` positional plus `-` prompt) and
+  https://github.com/openai/codex/blob/main/codex-rs/utils/cli/src/shared_options.rs
+  (`--model`, `--sandbox`, `-c` handling via CliConfigOverrides).
+  Docs samples:
+  https://developers.openai.com/codex/noninteractive (JSONL sample with
+  `thread.started` + `thread_id`, `turn.started`, `item.*`,
+  `turn.completed` + `usage`; `-o` writes final message to file and still
+  prints to stdout; `--output-schema` constrains final response;
+  `exec resume <SESSION_ID>` reuses session).
+- Global `--no-daemon` (run without shared background server):
+  https://developers.openai.com/codex/cli/reference (`--no-daemon`) and
+  `codex-rs/cli/src/main.rs` (`--no-daemon` cannot combine with `--remote`).
+  The adapter always passes `--no-daemon` before `exec` so paid turns stay
+  in the managed process group.
+- TOML `-c` values (`sandbox_mode`, `approval_policy`,
+  `model_reasoning_effort` with `'"value"'` quoting) and `--strict-config`:
+  https://developers.openai.com/codex/config-advanced (`-c key=value`,
+  TOML parsing, dedicated `--model` flag) and
+  https://developers.openai.com/codex/config-reference (`sandbox_mode`,
+  `approval_policy: never|on-request`, `model_reasoning_effort`).
+- Usage-limit / provider prose (used ONLY for structured `turn.failed` /
+  `error` classification; arbitrary stdout/stderr prose never drives a
+  provider hold):
+  https://github.com/openai/codex/blob/main/codex-rs/protocol/src/error.rs
+  (`UsageLimitReached`: "You've hit your usage limit ...", "Your workspace
+  is out of credits ...", "You hit your spend cap ...";
+  `QuotaExceeded`: "Quota exceeded ...";
+  `RateLimitExceeded`: "rate limit exceeded ...";
+  `ServerOverloaded`: "Selected model is at capacity ...") and
+  https://github.com/openai/codex/issues/37676 (rollout-budget `turn.failed`
+  with prose-only message and no usage) plus
+  https://github.com/openai/codex/issues/47728 (usage-limit turn ending as
+  `turn.completed` after `error` in app-server; the adapter treats any
+  recognized terminal `error`/`turn.failed` as taking precedence).
+
+Native behaviors established as evidence (synthetic fixtures model these):
+
+- Fresh argv: `codex --no-daemon exec -c ... --model M --json
+  --output-schema SCHEMA --output-last-message FINAL [-strict] -` with prompt
+  on stdin. Resumed argv inserts `resume SESSION_ID` immediately after `exec`.
+  Each `-c` value is one argv element with TOML string quoting.
+- Thread evidence: first trustworthy `thread.started.thread_id` is reported
+  synchronously to the controller observer; conflicting IDs or a returned ID
+  mismatching the requested resume ID invalidates the result without
+  persisting the mismatch.
+- Terminal evidence: `turn.completed` + zero exit + confirmed cleanup +
+  matching thread + valid final file is required. `turn.failed.error.message`
+  or top-level `error.message` is a recognized terminal error and takes
+  precedence over any final file.
+- Final file (`--output-last-message`): allocated under the operation private
+  dir outside the worktree; read only after the above gates; checked for path
+  identity, symlink, regular-file type, permissions, freshness (mtime >=
+  launch), and 16 KiB size bound. Stale or symlink files are rejected.
+- Usage (`turn.completed.usage`): per-turn cumulative session counters;
+  deltas computed only from comparable observations with a valid baseline.
+  Fresh turns use a zero baseline; resumed turns without a cursor yield
+  unknown (Incomplete) usage; regressing counters yield incomplete/partial
+  lower bounds; interrupted (cancelled) deltas are labeled unattributed.
+- Errors: only structured terminal messages with the pinned substrings above
+  classify as quota/provider; all other transport/protocol/invocation signals
+  stay local. Unknown versions warn; missing mandatory capabilities fail
+  preflight before inference.
+
+All fixtures in `codex_test.go` are synthetic (`FAKE_MODE=...`) and state the
+native behavior they model in comments. No paid inference runs in tests.
+Fake executables are built in test temp dirs with temp config/Git/data homes.
