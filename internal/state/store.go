@@ -1,0 +1,1090 @@
+// Run stores and the writer lifecycle for package state.
+
+package state
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/FraOre/doit/internal/validate"
+)
+
+// Writer holds exclusive execution ownership for a state root. Only one
+// writer exists at a time; the lock is acquired before any run identity is
+// inspected so a second writer is rejected even when it targets another
+// run. The lock file is released on Close but never removed, keeping the
+// inode stable across release and recovery.
+//
+// The writer tracks post-rename durability uncertainty: after a failure
+// past the rename step, further writes are refused and Durable reports
+// false until reconciliation synchronizes the required directories and
+// reloads the durable state. It also tracks which result artifacts have
+// confirmed durable installation, and snapshots may reference only those.
+type Writer struct {
+	root          string
+	runID         string
+	lock          *os.File
+	Hooks         FileHooks
+	snap          Snapshot
+	snapUncertain bool
+	resUncertain  bool
+	confirmed     map[uint64]bool
+}
+
+// RunID returns the writer's run ID.
+func (w *Writer) RunID() string {
+	return w.runID
+}
+
+// Snapshot returns an isolated copy of the writer's cached snapshot.
+func (w *Writer) Snapshot() Snapshot {
+	return cloneSnapshot(w.snap)
+}
+
+func cloneSnapshot(s Snapshot) Snapshot {
+	data, err := json.Marshal(s)
+	if err != nil {
+		return Snapshot{}
+	}
+	var out Snapshot
+	if err := json.Unmarshal(data, &out); err != nil {
+		return Snapshot{}
+	}
+	return out
+}
+
+// cloneApproval deep-copies approval inputs, including nested slices, maps
+// and pointers, so the writer owns state the caller cannot mutate.
+func cloneApproval(a Approval) (Approval, error) {
+	data, err := json.Marshal(a)
+	if err != nil {
+		return Approval{}, fmt.Errorf("state: cannot encode approval inputs: %w", err)
+	}
+	var out Approval
+	if err := json.Unmarshal(data, &out); err != nil {
+		return Approval{}, fmt.Errorf("state: cannot copy approval inputs: %w", err)
+	}
+	return out, nil
+}
+
+func openLockFile(root string) (*os.File, error) {
+	f, err := os.OpenFile(LockPath(root), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("state: cannot open writer lock: %w", err)
+	}
+	// Enforce owner-only permissions on the stable inode we own.
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("state: cannot secure writer lock: %w", err)
+	}
+	return f, nil
+}
+
+func (w *Writer) closeLock() {
+	if w.lock != nil {
+		unlockExclusive(w.lock)
+		w.lock.Close()
+		w.lock = nil
+	}
+}
+
+// Close releases exclusive ownership. The lock inode is kept in place.
+func (w *Writer) Close() error {
+	if w.lock == nil {
+		return nil
+	}
+	unlockErr := unlockExclusive(w.lock)
+	closeErr := w.lock.Close()
+	w.lock = nil
+	if unlockErr != nil {
+		return fmt.Errorf("state: cannot release writer lock: %w", unlockErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("state: cannot close writer lock: %w", closeErr)
+	}
+	return nil
+}
+
+// mkdirAllDurable creates a directory chain, synchronizing every parent
+// directory that gains a new entry so the chain survives a crash. Each
+// missing component is created one level at a time and its parent is
+// synced before continuing; pre-existing directories keep their
+// permissions untouched. If any step fails, directories created by this
+// call are removed again so a later attempt recreates and synchronizes
+// every unverified entry instead of inheriting it.
+func mkdirAllDurable(path string, perm os.FileMode, hooks FileHooks) (err error) {
+	clean := filepath.Clean(path)
+	cur := clean
+	var tail []string
+	for {
+		fi, serr := os.Stat(cur)
+		if serr == nil {
+			if !fi.IsDir() {
+				return fmt.Errorf("state: path component %s is not a directory", cur)
+			}
+			break
+		}
+		if !os.IsNotExist(serr) {
+			return fmt.Errorf("state: cannot inspect path %s: %w", cur, serr)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return fmt.Errorf("state: cannot create path %s", clean)
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+	}
+	var created []string
+	defer func() {
+		if err != nil {
+			for i := len(created) - 1; i >= 0; i-- {
+				os.Remove(created[i])
+			}
+		}
+	}()
+	for _, comp := range tail {
+		child := filepath.Join(cur, comp)
+		if merr := os.Mkdir(child, perm); merr != nil {
+			if os.IsExist(merr) {
+				if fi, serr := os.Stat(child); serr != nil || !fi.IsDir() {
+					return fmt.Errorf("state: path component %s is not a directory", child)
+				}
+			} else {
+				return fmt.Errorf("state: cannot create directory %s: %w", child, merr)
+			}
+		} else {
+			if cerr := os.Chmod(child, perm); cerr != nil {
+				return fmt.Errorf("state: cannot secure directory %s: %w", child, cerr)
+			}
+			created = append(created, child)
+		}
+		if serr := syncDir(cur, hooks); serr != nil {
+			return fmt.Errorf("state: cannot synchronize parent directory %s: %w", cur, serr)
+		}
+		cur = child
+	}
+	return nil
+}
+
+// CreateRun durably creates a run directory and its initial snapshot while
+// holding the state-root writer lock. The returned writer keeps the lock
+// until Close; the caller must not launch work before CreateRun succeeds.
+// Every newly created directory entry, including the run entry in the
+// runs directory and the runs entry in the state root, is synchronized
+// before the usable writer is returned.
+func CreateRun(root string, appr Approval) (*Writer, error) {
+	return CreateRunWithHooks(root, appr, defaultHooks())
+}
+
+// syncChainToRoot synchronizes a directory and every ancestor up to the
+// filesystem root. After acquiring the state-root lock, the winner must
+// establish durability for entries a racing creator may have left
+// unsynchronized: a creator paused at a parent sync leaves a complete but
+// partially unsynchronized chain that a second creator would otherwise
+// inherit without ever synchronizing.
+func syncChainToRoot(path string, hooks FileHooks) error {
+	cur := filepath.Clean(path)
+	for i := 0; i < 1024; i++ {
+		if err := syncDir(cur, hooks); err != nil {
+			return fmt.Errorf("state: cannot synchronize directory %s: %w", cur, err)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return nil
+		}
+		cur = parent
+	}
+	return fmt.Errorf("state: ancestor chain too deep for %s", path)
+}
+
+// CreateRunWithHooks is CreateRun with injectable durability behavior for
+// tests proving that new directory entries are synchronized.
+func CreateRunWithHooks(root string, appr Approval, hooks FileHooks) (*Writer, error) {
+	canon, err := CanonicalRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	// Phase 1 (unserialized): best-effort chain so the lock file can be
+	// opened. Failed attempts roll their new entries back.
+	if err := mkdirAllDurable(canon, 0o700, hooks); err != nil {
+		return nil, err
+	}
+	owned, err := cloneApproval(appr)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateApproval(owned); err != nil {
+		return nil, err
+	}
+	if owned.StateRoot != canon {
+		return nil, fmt.Errorf("state: approval state root must match canonical state root")
+	}
+	runID, err := NewRunID()
+	if err != nil {
+		return nil, err
+	}
+	lockF, err := openLockFile(canon)
+	if err != nil {
+		return nil, err
+	}
+	if err := tryLockExclusive(lockF); err != nil {
+		lockF.Close()
+		return nil, err
+	}
+	w := &Writer{root: canon, runID: runID, lock: lockF, Hooks: hooks.withDefaults(), confirmed: map[uint64]bool{}}
+	// Phase 2 (serialized by the lock): the winner establishes durability
+	// for the whole ancestor chain, including entries a racing creator may
+	// have created without synchronizing, before becoming usable.
+	if err := syncChainToRoot(canon, w.Hooks); err != nil {
+		w.closeLock()
+		return nil, err
+	}
+	runDir := RunDir(canon, runID)
+	cleanup := func() {
+		os.RemoveAll(runDir)
+		w.closeLock()
+	}
+	if _, err := os.Lstat(runDir); err == nil {
+		cleanup()
+		return nil, fmt.Errorf("state: run directory already exists")
+	}
+	if err := mkdirAllDurable(runDir, 0o700, hooks); err != nil {
+		cleanup()
+		return nil, err
+	}
+	if err := os.Chmod(runDir, 0o700); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("state: cannot secure run directory: %w", err)
+	}
+	resDir := ResultsDir(canon, runID)
+	if err := mkdirAllDurable(resDir, 0o700, hooks); err != nil {
+		cleanup()
+		return nil, err
+	}
+	if err := os.Chmod(resDir, 0o700); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("state: cannot secure results directory: %w", err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	snap := Snapshot{
+		Version:       SnapshotVersion,
+		RunID:         runID,
+		Revision:      1,
+		Generation:    1,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+		Approval:      owned,
+		RunStatus:     RunCreated,
+		Tasks:         []TaskState{},
+		Sessions:      map[string]string{},
+		Reservations:  Reservations{DeveloperAttempts: map[string]int{}, ReviewCycles: map[string]int{}},
+		Usage:         map[string]RoleUsage{},
+		GateHistory:   []GateEvidence{},
+		ReviewHistory: []VerdictEvidence{},
+		ResultRefs:    []uint64{},
+	}
+	if err := validateSnapshot(snap); err != nil {
+		cleanup()
+		return nil, err
+	}
+	data, err := json.Marshal(snap)
+	if err != nil {
+		cleanup()
+		return nil, fmt.Errorf("state: cannot encode snapshot: %w", err)
+	}
+	if err := writeFileDurable(runDir, SnapshotPath(canon, runID), data, w.Hooks); err != nil {
+		cleanup()
+		return nil, err
+	}
+	// Synchronize the entries created above the run directory before the
+	// writer becomes usable.
+	runsDir := filepath.Join(canon, runsDirName)
+	if err := syncDir(runsDir, w.Hooks); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("state: cannot synchronize runs directory: %w", err)
+	}
+	if err := syncDir(canon, w.Hooks); err != nil {
+		cleanup()
+		return nil, fmt.Errorf("state: cannot synchronize state root: %w", err)
+	}
+	w.snap = snap
+	return w, nil
+}
+
+// CreateRunFromValidation creates a run from MVP-02 validation output.
+func CreateRunFromValidation(root string, res *validate.Result) (*Writer, error) {
+	if res == nil {
+		return nil, fmt.Errorf("state: validation result is required")
+	}
+	return CreateRun(root, ApprovalFromValidation(res))
+}
+
+// Acquire takes the state-root writer lock for an existing run and loads
+// its durable snapshot. The lock precedes every run check, so a held lock
+// rejects the acquisition even for a different run ID. The directory entries
+// holding the loaded state are synchronized, establishing durability of
+// the recovered snapshot before the writer becomes usable.
+func Acquire(root, runID string) (*Writer, error) {
+	if err := ValidateRunID(runID); err != nil {
+		return nil, err
+	}
+	canon, err := CanonicalRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	lockF, err := openLockFile(canon)
+	if err != nil {
+		return nil, err
+	}
+	if err := tryLockExclusive(lockF); err != nil {
+		lockF.Close()
+		return nil, err
+	}
+	w := &Writer{root: canon, runID: runID, lock: lockF, Hooks: defaultHooks(), confirmed: map[uint64]bool{}}
+	snap, err := loadFrom(canon, runID)
+	if err != nil {
+		w.closeLock()
+		return nil, err
+	}
+	if snap.Approval.StateRoot != canon {
+		w.closeLock()
+		return nil, fmt.Errorf("state: snapshot state root mismatch")
+	}
+	// Establish durability of the recovered state before handing out the
+	// writer: a crash may have left visible but unsynchronized entries.
+	if err := syncDir(RunDir(canon, runID), w.Hooks); err != nil {
+		w.closeLock()
+		return nil, fmt.Errorf("state: cannot establish snapshot durability: %w", err)
+	}
+	if err := syncDir(ResultsDir(canon, runID), w.Hooks); err != nil {
+		w.closeLock()
+		return nil, fmt.Errorf("state: cannot establish result durability: %w", err)
+	}
+	for _, seq := range snap.ResultRefs {
+		w.confirmed[seq] = true
+	}
+	w.snap = snap
+	return w, nil
+}
+
+func loadFrom(root, runID string) (Snapshot, error) {
+	var zero Snapshot
+	path := SnapshotPath(root, runID)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return zero, fmt.Errorf("state: cannot read snapshot: %w", err)
+	}
+	snap, err := parseSnapshot(data)
+	if err != nil {
+		return zero, err
+	}
+	if snap.RunID != runID {
+		return zero, fmt.Errorf("state: snapshot run mismatch")
+	}
+	// Execution-grade loading validates every referenced artifact and the
+	// operation evidence: dangling or mismatched references fence
+	// execution instead of authorizing it.
+	if err := CheckResultRefs(root, runID, snap); err != nil {
+		return zero, err
+	}
+	if err := checkOperationEvidence(root, runID, snap); err != nil {
+		return zero, err
+	}
+	return snap, nil
+}
+
+// Load reads one run snapshot without taking the writer lock. Malformed or
+// incompatible state is an error and must fence execution.
+func Load(root, runID string) (Snapshot, error) {
+	if err := ValidateRunID(runID); err != nil {
+		return Snapshot{}, err
+	}
+	canon, err := CanonicalRoot(root)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	return loadFrom(canon, runID)
+}
+
+// Durable reports whether the writer has no outstanding durability
+// uncertainty. Launch work only when the governing write returned nil and
+// Durable reports true.
+func (w *Writer) Durable() bool {
+	return w.lock != nil && !w.snapUncertain && !w.resUncertain
+}
+
+// Reconcile establishes durability after a durability failure: it
+// synchronizes the directories holding the snapshot and result entries,
+// then reloads the durable state and refreshes the writer cache. It fails
+// while the required synchronization fails, keeping further writes and
+// launch authorization barred. Call it before treating an operation as
+// durable or launching work.
+func (w *Writer) Reconcile() (Snapshot, error) {
+	if w.lock == nil {
+		return Snapshot{}, fmt.Errorf("state: writer is closed")
+	}
+	if err := syncDir(RunDir(w.root, w.runID), w.Hooks); err != nil {
+		return Snapshot{}, fmt.Errorf("state: cannot establish snapshot durability: %w", err)
+	}
+	if err := syncDir(ResultsDir(w.root, w.runID), w.Hooks); err != nil {
+		return Snapshot{}, fmt.Errorf("state: cannot establish result durability: %w", err)
+	}
+	snap, err := loadFrom(w.root, w.runID)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if w.confirmed == nil {
+		w.confirmed = map[uint64]bool{}
+	}
+	for _, seq := range snap.ResultRefs {
+		w.confirmed[seq] = true
+	}
+	w.snapUncertain = false
+	w.resUncertain = false
+	w.snap = snap
+	return cloneSnapshot(snap), nil
+}
+
+// ReconcileResult explicitly establishes durability for one installed
+// result artifact and confirms it for future references. Use it when a
+// result write reported uncertainty, or when an artifact reached the
+// results directory without StoreResult confirming it.
+func (w *Writer) ReconcileResult(seq uint64) error {
+	if w.lock == nil {
+		return fmt.Errorf("state: writer is closed")
+	}
+	if seq == 0 {
+		return fmt.Errorf("state: result seq must be positive")
+	}
+	if err := syncDir(ResultsDir(w.root, w.runID), w.Hooks); err != nil {
+		return fmt.Errorf("state: cannot establish result durability: %w", err)
+	}
+	res, err := LoadResult(w.root, w.runID, seq)
+	if err != nil {
+		return err
+	}
+	if res.RunID != w.runID || res.Seq != seq {
+		return fmt.Errorf("state: result %d identity mismatch", seq)
+	}
+	if w.confirmed == nil {
+		w.confirmed = map[uint64]bool{}
+	}
+	w.confirmed[seq] = true
+	w.resUncertain = false
+	return nil
+}
+
+// ReconcileOperation records later cleanup proof against the original
+// operation. It is the only path that moves a completed operation from
+// uncertain to confirmed cleanup: the persisted intent, its binding and
+// its reservation stay untouched, the matching result artifact is
+// re-validated, and the supplied proof is recorded in the same atomic
+// revision. The writer must be free of durability uncertainty.
+func (w *Writer) ReconcileOperation(seq uint64, detail string) error {
+	if w.lock == nil {
+		return fmt.Errorf("state: writer is closed")
+	}
+	if w.snapUncertain || w.resUncertain {
+		return fmt.Errorf("state: writer has unresolved durability uncertainty, reconcile first: %w", ErrMaybeVisible)
+	}
+	if seq == 0 {
+		return fmt.Errorf("state: result seq must be positive")
+	}
+	if strings.TrimSpace(detail) == "" {
+		return fmt.Errorf("state: reconciliation requires cleanup proof")
+	}
+	if err := checkText(detail, "reconciliation detail", maxCleanupDetail); err != nil {
+		return err
+	}
+	op := w.snap.CurrentOperation
+	if op == nil || op.Seq != seq {
+		return fmt.Errorf("state: operation %d is not the current operation", seq)
+	}
+	if op.State != OpCompleted || op.Cleanup != CleanupUncertain {
+		return fmt.Errorf("state: operation %d has no uncertain cleanup to reconcile", seq)
+	}
+	if !w.confirmed[seq] {
+		return fmt.Errorf("state: result %d installation durability is unconfirmed; reconcile it before referencing", seq)
+	}
+	res, err := LoadResult(w.root, w.runID, seq)
+	if err != nil {
+		return fmt.Errorf("state: completed operation %d lacks its result artifact: %w", seq, err)
+	}
+	if res.Cleanup != CleanupUncertain {
+		return fmt.Errorf("state: result %d cleanup is not uncertain", seq)
+	}
+	if err := operationMatchesResult(op, res); err != nil {
+		return err
+	}
+	next := cloneSnapshot(w.snap)
+	next.Revision++
+	next.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	next.CurrentOperation.Cleanup = CleanupConfirmed
+	next.CurrentOperation.CleanupDetail = detail
+	if err := validateSnapshot(next); err != nil {
+		return err
+	}
+	if err := checkReservationAdvance(w.snap.Reservations, next.Reservations, op, next.CurrentOperation); err != nil {
+		return err
+	}
+	data, err := json.Marshal(next)
+	if err != nil {
+		return fmt.Errorf("state: cannot encode snapshot: %w", err)
+	}
+	if len(data) > maxSnapshotBytes {
+		return fmt.Errorf("state: snapshot exceeds size bound")
+	}
+	if err := writeFileDurable(RunDir(w.root, w.runID), SnapshotPath(w.root, w.runID), data, w.Hooks); err != nil {
+		if errors.Is(err, ErrMaybeVisible) {
+			w.snapUncertain = true
+		}
+		return err
+	}
+	w.snap = next
+	return nil
+}
+
+// intOrZero reads a ledger entry with a missing key counting as zero.
+func intOrZero(m map[string]int, task string) int {
+	if m == nil {
+		return 0
+	}
+	return m[task]
+}
+
+// ledgerEqual compares ledgers with missing keys counting as zero, so a nil
+// map and an empty map compare equal.
+func ledgerEqual(a, b map[string]int) bool {
+	for k, v := range a {
+		if bv, ok := b[k]; ok {
+			if bv != v {
+				return false
+			}
+		} else if v != 0 {
+			return false
+		}
+	}
+	for k, v := range b {
+		if _, ok := a[k]; !ok && v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// ledgerEqualExcept compares ledgers while skipping one key that carries an
+// expected reservation movement.
+func ledgerEqualExcept(a, b map[string]int, except string) bool {
+	for k, v := range a {
+		if k == except {
+			continue
+		}
+		if bv, ok := b[k]; ok {
+			if bv != v {
+				return false
+			}
+		} else if v != 0 {
+			return false
+		}
+	}
+	for k, v := range b {
+		if k == except {
+			continue
+		}
+		if _, ok := a[k]; !ok && v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func reservationsEqual(a, b Reservations) bool {
+	return a.DeveloperInvocations == b.DeveloperInvocations &&
+		a.ReviewerInvocations == b.ReviewerInvocations &&
+		ledgerEqual(a.DeveloperAttempts, b.DeveloperAttempts) &&
+		ledgerEqual(a.ReviewCycles, b.ReviewCycles)
+}
+
+// isNewIntent reports whether next starts a new operation identity: a
+// non-nil operation whose sequence differs from the persisted one, or the
+// first operation after none.
+func isNewIntent(prevOp, nextOp *Operation) bool {
+	return nextOp != nil && (prevOp == nil || prevOp.Seq != nextOp.Seq)
+}
+
+// checkSeqAdvance enforces the monotonic per-run operation sequence
+// high-water mark and stamps it. A new intent must take a sequence above
+// the mark; any other save must preserve it. Reused sequences fail closed,
+// including after a completed operation was cleared.
+func checkSeqAdvance(prevHW uint64, prevOp, nextOp *Operation, submittedHW uint64) (uint64, error) {
+	if isNewIntent(prevOp, nextOp) {
+		if nextOp.Seq <= prevHW {
+			return 0, fmt.Errorf("state: operation seq %d was already used", nextOp.Seq)
+		}
+		return nextOp.Seq, nil
+	}
+	if submittedHW != prevHW {
+		return 0, fmt.Errorf("state: operation sequence high-water mark must be preserved")
+	}
+	return prevHW, nil
+}
+
+// uint64PtrEqual compares optional operation references with nil counting
+// as absent on both sides.
+func uint64PtrEqual(a, b *uint64) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+// checkSameOperationBinding pins a persisted operation's identity and
+// binding. Same-sequence updates may record lifecycle and evidence (state,
+// process identity, session, allowance, cleanup) but must not change the
+// reservation, the bound task and role, or the identifying kind, candidate,
+// parent, gate and review references and expected tips.
+func checkSameOperationBinding(prevOp, nextOp *Operation) error {
+	if nextOp.Paid != prevOp.Paid || nextOp.Role != prevOp.Role ||
+		nextOp.ReservedInvocation != prevOp.ReservedInvocation ||
+		nextOp.ReservedAttempt != prevOp.ReservedAttempt ||
+		nextOp.ReservedCycle != prevOp.ReservedCycle {
+		return fmt.Errorf("state: operation %d must retain its original reservation", nextOp.Seq)
+	}
+	if nextOp.TaskID != prevOp.TaskID {
+		return fmt.Errorf("state: operation %d must remain bound to task %q", nextOp.Seq, prevOp.TaskID)
+	}
+	if nextOp.Kind != prevOp.Kind {
+		return fmt.Errorf("state: operation %d must retain its kind %q", nextOp.Seq, prevOp.Kind)
+	}
+	if nextOp.Candidate != prevOp.Candidate {
+		return fmt.Errorf("state: operation %d must retain its original candidate identity", nextOp.Seq)
+	}
+	if nextOp.TaskParent != prevOp.TaskParent {
+		return fmt.Errorf("state: operation %d must retain its task parent", nextOp.Seq)
+	}
+	if nextOp.ExpectedOld != prevOp.ExpectedOld || nextOp.ExpectedNew != prevOp.ExpectedNew {
+		return fmt.Errorf("state: operation %d must retain its expected tips", nextOp.Seq)
+	}
+	if !slices.Equal(nextOp.GateOpSeqs, prevOp.GateOpSeqs) {
+		return fmt.Errorf("state: operation %d must retain its gate references", nextOp.Seq)
+	}
+	if !uint64PtrEqual(nextOp.ReviewOpSeq, prevOp.ReviewOpSeq) {
+		return fmt.Errorf("state: operation %d must retain its review reference", nextOp.Seq)
+	}
+	return nil
+}
+
+// checkReservationAdvance enforces atomic paid reservations: a new paid
+// intent reserves exactly one role invocation and the matching attempt or
+// cycle in the same revision, while updates to the same operation and all
+// unpaid steps leave the ledger untouched. Missing, reused or
+// double-counted reservations fail closed.
+func checkReservationAdvance(prevRes, nextRes Reservations, prevOp, nextOp *Operation) error {
+	if prevOp != nil && nextOp != nil && prevOp.Seq == nextOp.Seq {
+		// Updates to the same operation retain its original reservation
+		// and binding without incrementing either again.
+		if err := checkSameOperationBinding(prevOp, nextOp); err != nil {
+			return err
+		}
+		if !reservationsEqual(prevRes, nextRes) {
+			return fmt.Errorf("state: operation %d must retain its reservation without change", nextOp.Seq)
+		}
+		return nil
+	}
+	if nextOp != nil && nextOp.Paid {
+		if nextOp.TaskID == "" {
+			return fmt.Errorf("state: paid operation requires a task for its reservation")
+		}
+		switch nextOp.Role {
+		case RoleDeveloper:
+			if nextRes.DeveloperInvocations != prevRes.DeveloperInvocations+1 ||
+				nextRes.ReviewerInvocations != prevRes.ReviewerInvocations {
+				return fmt.Errorf("state: paid developer operation %d must reserve exactly one new developer invocation", nextOp.Seq)
+			}
+			if intOrZero(nextRes.DeveloperAttempts, nextOp.TaskID) != intOrZero(prevRes.DeveloperAttempts, nextOp.TaskID)+1 ||
+				!ledgerEqualExcept(nextRes.DeveloperAttempts, prevRes.DeveloperAttempts, nextOp.TaskID) ||
+				!ledgerEqual(nextRes.ReviewCycles, prevRes.ReviewCycles) {
+				return fmt.Errorf("state: paid developer operation %d must reserve exactly one new attempt for task %q", nextOp.Seq, nextOp.TaskID)
+			}
+		case RoleReviewer:
+			if nextRes.ReviewerInvocations != prevRes.ReviewerInvocations+1 ||
+				nextRes.DeveloperInvocations != prevRes.DeveloperInvocations {
+				return fmt.Errorf("state: paid reviewer operation %d must reserve exactly one new reviewer invocation", nextOp.Seq)
+			}
+			if intOrZero(nextRes.ReviewCycles, nextOp.TaskID) != intOrZero(prevRes.ReviewCycles, nextOp.TaskID)+1 ||
+				!ledgerEqualExcept(nextRes.ReviewCycles, prevRes.ReviewCycles, nextOp.TaskID) ||
+				!ledgerEqual(nextRes.DeveloperAttempts, prevRes.DeveloperAttempts) {
+				return fmt.Errorf("state: paid reviewer operation %d must reserve exactly one new review cycle for task %q", nextOp.Seq, nextOp.TaskID)
+			}
+		default:
+			return fmt.Errorf("state: paid operation %d requires a known role", nextOp.Seq)
+		}
+		return nil
+	}
+	if !reservationsEqual(prevRes, nextRes) {
+		return fmt.Errorf("state: reservations must not change without a new paid intent")
+	}
+	return nil
+}
+
+// checkOperationAdvance requires the previous operation outcome and cleanup
+// evidence to be recorded before the snapshot moves on: clearing the
+// current operation or replacing it with another sequence is allowed only
+// when the previous sequence is referenced, the referenced outcome matches
+// the persisted outgoing intent, and cleanup is confirmed either by the
+// intent or by the matching durable evidence. A completed operation must
+// reference its own result in the same snapshot.
+func checkOperationAdvance(root, runID string, prevOp, nextOp *Operation, refs []uint64) error {
+	refSet := map[uint64]bool{}
+	for _, r := range refs {
+		refSet[r] = true
+	}
+	if nextOp != nil && nextOp.State == OpCompleted && !refSet[nextOp.Seq] {
+		return fmt.Errorf("state: completed operation %d requires its result artifact", nextOp.Seq)
+	}
+	if prevOp != nil && (nextOp == nil || nextOp.Seq != prevOp.Seq) {
+		if !refSet[prevOp.Seq] {
+			return fmt.Errorf("state: operation %d outcome must be recorded before advancing", prevOp.Seq)
+		}
+		res, err := LoadResult(root, runID, prevOp.Seq)
+		if err != nil {
+			return fmt.Errorf("state: outgoing operation %d lacks its result artifact: %w", prevOp.Seq, err)
+		}
+		if err := operationMatchesResult(prevOp, res); err != nil {
+			return err
+		}
+		// The outgoing operation stays fenced until cleanup is confirmed:
+		// either the persisted intent already records confirmed cleanup,
+		// or the matching durable evidence itself confirms it. An
+		// uncertain outcome on both sides keeps fencing, so a durable
+		// intent with confirming evidence still finalizes in one update
+		// while an uncertain result waits for explicit reconciliation.
+		if prevOp.Cleanup != CleanupConfirmed && res.Cleanup != CleanupConfirmed {
+			return fmt.Errorf("state: operation %d has no confirmed cleanup", prevOp.Seq)
+		}
+	}
+	return nil
+}
+
+// operationMatchesResult requires the recorded outcome to match the
+// operation it resolves: kind, task and applicable candidate and parent
+// identity must agree.
+func operationMatchesResult(op *Operation, res Result) error {
+	if res.Kind != op.Kind {
+		return fmt.Errorf("state: result %d kind %q does not match operation kind %q", op.Seq, res.Kind, op.Kind)
+	}
+	if res.TaskID != op.TaskID {
+		return fmt.Errorf("state: result %d task %q does not match operation task %q", op.Seq, res.TaskID, op.TaskID)
+	}
+	if op.TaskParent != "" && res.TaskParent != op.TaskParent {
+		return fmt.Errorf("state: result %d does not match operation task parent", op.Seq)
+	}
+	if op.Candidate != "" && res.Candidate != op.Candidate {
+		return fmt.Errorf("state: result %d does not match operation candidate", op.Seq)
+	}
+	return nil
+}
+
+// checkOperationEvidence requires the recorded outcome to match the
+// operation it resolves in kind, task and applicable candidate and parent
+// identity. A mismatch keeps the execution fence, and uncertain cleanup
+// never clears it (see HasUnresolvedExecution). Cleanup preservation is
+// enforced separately when an operation first completes.
+func checkOperationEvidence(root, runID string, snap Snapshot) error {
+	op := snap.CurrentOperation
+	if op == nil || op.State != OpCompleted {
+		return nil
+	}
+	res, err := LoadResult(root, runID, op.Seq)
+	if err != nil {
+		return fmt.Errorf("state: completed operation %d lacks its result artifact: %w", op.Seq, err)
+	}
+	return operationMatchesResult(op, res)
+}
+
+// checkCompletionPreservation enforces the cleanup lifecycle around the
+// initial completion: marking an operation completed preserves the cleanup
+// status recorded in its matching immutable result artifact, so an
+// uncertain result never becomes confirmed through a snapshot field
+// change. Once completed, cleanup evidence is immutable through Save; only
+// the explicit reconciliation path records later cleanup proof.
+func checkCompletionPreservation(root, runID string, prevOp, nextOp *Operation) error {
+	if nextOp == nil || nextOp.State != OpCompleted {
+		return nil
+	}
+	if prevOp != nil && prevOp.Seq == nextOp.Seq && prevOp.State == OpCompleted {
+		if nextOp.Cleanup != prevOp.Cleanup || nextOp.CleanupDetail != prevOp.CleanupDetail {
+			return fmt.Errorf("state: operation %d cleanup evidence is immutable; use explicit reconciliation", nextOp.Seq)
+		}
+		return nil
+	}
+	res, err := LoadResult(root, runID, nextOp.Seq)
+	if err != nil {
+		return fmt.Errorf("state: completed operation %d lacks its result artifact: %w", nextOp.Seq, err)
+	}
+	if nextOp.Cleanup != res.Cleanup {
+		return fmt.Errorf("state: result %d cleanup %q does not match operation cleanup %q", nextOp.Seq, res.Cleanup, nextOp.Cleanup)
+	}
+	return nil
+}
+
+// Save atomically persists the next snapshot revision. The writer must be
+// free of durability uncertainty; the revision must be the direct
+// successor; a new intent must take an unused operation sequence above the
+// high-water mark, which Save stamps; the generation must not decrease;
+// approval inputs and creation time are immutable; a new paid intent
+// atomically reserves exactly one matching invocation and attempt or cycle
+// while every other update leaves the ledger untouched; same-sequence
+// updates retain the operation's reservation and binding; completing an
+// operation preserves the cleanup status recorded in its matching result
+// artifact; clearing or replacing an operation requires the referenced
+// outcome to match the persisted intent with confirmed cleanup on either
+// side; every referenced result must already be installed with confirmed
+// durability. The writer stamps UpdatedAt and the high-water mark itself.
+func (w *Writer) Save(next Snapshot) error {
+	if w.lock == nil {
+		return fmt.Errorf("state: writer is closed")
+	}
+	if w.snapUncertain || w.resUncertain {
+		return fmt.Errorf("state: writer has unresolved durability uncertainty, reconcile first: %w", ErrMaybeVisible)
+	}
+	next.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	nextHW, err := checkSeqAdvance(w.snap.OpSeqHighWater, w.snap.CurrentOperation, next.CurrentOperation, next.OpSeqHighWater)
+	if err != nil {
+		return err
+	}
+	next.OpSeqHighWater = nextHW
+	if err := validateSnapshot(next); err != nil {
+		return err
+	}
+	if next.RunID != w.runID {
+		return fmt.Errorf("state: snapshot run mismatch")
+	}
+	if next.Revision != w.snap.Revision+1 {
+		return fmt.Errorf("state: snapshot revision %d does not follow %d: %w", next.Revision, w.snap.Revision, ErrConflict)
+	}
+	if next.Generation < w.snap.Generation {
+		return fmt.Errorf("state: snapshot generation must not decrease")
+	}
+	if next.CreatedAt != w.snap.CreatedAt {
+		return fmt.Errorf("state: snapshot created_at is immutable")
+	}
+	if !snapApprovalEqual(next.Approval, w.snap.Approval) {
+		return fmt.Errorf("state: approval inputs are immutable")
+	}
+	if err := checkReservationAdvance(w.snap.Reservations, next.Reservations, w.snap.CurrentOperation, next.CurrentOperation); err != nil {
+		return err
+	}
+	if err := checkOperationAdvance(w.root, w.runID, w.snap.CurrentOperation, next.CurrentOperation, next.ResultRefs); err != nil {
+		return err
+	}
+	if err := w.checkConfirmed(next.ResultRefs); err != nil {
+		return err
+	}
+	if err := CheckResultRefs(w.root, w.runID, next); err != nil {
+		return err
+	}
+	if err := checkOperationEvidence(w.root, w.runID, next); err != nil {
+		return err
+	}
+	if err := checkCompletionPreservation(w.root, w.runID, w.snap.CurrentOperation, next.CurrentOperation); err != nil {
+		return err
+	}
+	data, err := json.Marshal(next)
+	if err != nil {
+		return fmt.Errorf("state: cannot encode snapshot: %w", err)
+	}
+	if len(data) > maxSnapshotBytes {
+		return fmt.Errorf("state: snapshot exceeds size bound")
+	}
+	if err := writeFileDurable(RunDir(w.root, w.runID), SnapshotPath(w.root, w.runID), data, w.Hooks); err != nil {
+		if errors.Is(err, ErrMaybeVisible) {
+			w.snapUncertain = true
+		}
+		return err
+	}
+	w.snap = cloneSnapshot(next)
+	return nil
+}
+
+func snapApprovalEqual(a, b Approval) bool {
+	aj, err := json.Marshal(a)
+	if err != nil {
+		return false
+	}
+	bj, err := json.Marshal(b)
+	if err != nil {
+		return false
+	}
+	return string(aj) == string(bj)
+}
+
+// checkConfirmed requires every referenced result to have confirmed
+// durable installation by this writer. Artifacts confirmed through
+// StoreResult, ReconcileResult, Acquire or Reconcile qualify; a merely
+// visible file never authorizes a reference.
+func (w *Writer) checkConfirmed(refs []uint64) error {
+	for _, seq := range refs {
+		if !w.confirmed[seq] {
+			return fmt.Errorf("state: result %d installation durability is unconfirmed; reconcile it before referencing", seq)
+		}
+	}
+	return nil
+}
+
+// StoreResult durably installs one immutable result artifact for the
+// writer's persisted current operation intent. The artifact must match the
+// durable intent in sequence, kind, task and applicable candidate and
+// parent identity: results cannot be preinstalled before their intent
+// exists, and a new intent can never adopt a foreign artifact. The artifact
+// must be synced before any snapshot references it, and an existing
+// sequence is never overwritten. A post-rename failure marks the writer
+// uncertain; ReconcileResult establishes the artifact's durability.
+func (w *Writer) StoreResult(res Result) error {
+	if w.lock == nil {
+		return fmt.Errorf("state: writer is closed")
+	}
+	if w.snapUncertain || w.resUncertain {
+		return fmt.Errorf("state: writer has unresolved durability uncertainty, reconcile first: %w", ErrMaybeVisible)
+	}
+	if err := validateResult(res); err != nil {
+		return err
+	}
+	if res.RunID != w.runID {
+		return fmt.Errorf("state: result run mismatch")
+	}
+	op := w.snap.CurrentOperation
+	if op == nil || op.Seq != res.Seq {
+		return fmt.Errorf("state: result seq %d has no matching operation intent", res.Seq)
+	}
+	if err := operationMatchesResult(op, res); err != nil {
+		return err
+	}
+	path := resultPath(w.root, w.runID, res.Seq)
+	if _, err := os.Lstat(path); err == nil {
+		return fmt.Errorf("state: result seq %d is immutable: %w", res.Seq, ErrResultExists)
+	}
+	data, err := json.Marshal(res)
+	if err != nil {
+		return fmt.Errorf("state: cannot encode result: %w", err)
+	}
+	if err := writeFileDurable(ResultsDir(w.root, w.runID), path, data, w.Hooks); err != nil {
+		if errors.Is(err, ErrMaybeVisible) {
+			w.resUncertain = true
+		}
+		return err
+	}
+	if w.confirmed == nil {
+		w.confirmed = map[uint64]bool{}
+	}
+	w.confirmed[res.Seq] = true
+	return nil
+}
+
+// LoadResult reads one installed result artifact without taking the lock.
+func LoadResult(root, runID string, seq uint64) (Result, error) {
+	var zero Result
+	if seq == 0 {
+		return zero, fmt.Errorf("state: result seq must be positive")
+	}
+	if err := ValidateRunID(runID); err != nil {
+		return zero, err
+	}
+	canon, err := CanonicalRoot(root)
+	if err != nil {
+		return zero, err
+	}
+	data, err := os.ReadFile(resultPath(canon, runID, seq))
+	if err != nil {
+		return zero, fmt.Errorf("state: cannot read result %d: %w", seq, err)
+	}
+	r, err := parseResult(data)
+	if err != nil {
+		return zero, err
+	}
+	if r.RunID != runID || r.Seq != seq {
+		return zero, fmt.Errorf("state: result %d identity mismatch", seq)
+	}
+	return r, nil
+}
+
+// CheckResultRefs verifies that every result referenced by the snapshot is
+// installed and valid. Unreferenced artifacts are ignored: they can never
+// authorize a transition on their own.
+func CheckResultRefs(root, runID string, snap Snapshot) error {
+	for _, seq := range snap.ResultRefs {
+		if _, err := LoadResult(root, runID, seq); err != nil {
+			return fmt.Errorf("state: referenced result %d is not installed: %w", seq, err)
+		}
+	}
+	return nil
+}
+
+// RequireResult reports whether a result sequence authorizes progress under
+// the snapshot. An orphaned artifact left by an interrupted write is not
+// referenced and fails closed here.
+func RequireResult(snap Snapshot, seq uint64) error {
+	if !snap.ReferencesResult(seq) {
+		return fmt.Errorf("state: result %d is not referenced and cannot authorize a transition", seq)
+	}
+	return nil
+}
+
+// CheckLaunchAllowed scans every run under the state root and refuses new
+// work when any run carries unresolved execution or unreadable state. It
+// takes no lock so readers and a fresh controller can inspect the fence.
+// Process liveness is never consulted: a stored PID alone authorizes
+// nothing.
+func CheckLaunchAllowed(root string) error {
+	canon, err := CanonicalRoot(root)
+	if err != nil {
+		return err
+	}
+	runs := filepath.Join(canon, runsDirName)
+	dirEntries, err := os.ReadDir(runs)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("state: cannot list runs: %w", err)
+	}
+	for _, e := range dirEntries {
+		if !e.IsDir() {
+			continue
+		}
+		if ValidateRunID(e.Name()) != nil {
+			continue
+		}
+		snap, err := loadFrom(canon, e.Name())
+		if err != nil {
+			return fmt.Errorf("state: run %s snapshot unreadable, execution fenced: %v", e.Name(), err)
+		}
+		if snap.HasUnresolvedExecution() {
+			return fmt.Errorf("state: run %s has unresolved execution: %w", e.Name(), ErrFenced)
+		}
+	}
+	return nil
+}
+
+// PaidIntent records a paid intent together with its reservation so a test
+// or controller can persist both atomically in one snapshot revision.
+func PaidIntent(seq uint64, kind, taskID, role string, allowanceMs int64) *Operation {
+	return &Operation{
+		Seq:                 seq,
+		Kind:                kind,
+		TaskID:              taskID,
+		Role:                role,
+		Paid:                true,
+		ReservedInvocation:  true,
+		ReservedAttempt:     role == RoleDeveloper,
+		ReservedCycle:       role == RoleReviewer,
+		InFlightAllowanceMs: allowanceMs,
+		State:               OpIntended,
+	}
+}
