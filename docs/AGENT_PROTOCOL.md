@@ -164,7 +164,10 @@ opencode run --standalone --format json --model PROVIDER/MODEL[#VARIANT]
   session and terminal protocol evidence. Codex requires `turn.completed`
   and a valid final file. A recognized terminal error takes precedence.
   OpenCode v2.4.3 uses zero exit, session-bearing events and a valid last
-  assistant text envelope. A missing usage-only event does not invalidate
+assistant text envelope. Assemble fragments only when the stream identifies
+the same logical text part. If a projected final fragment could be a suffix
+of a live part and their identities cannot be matched, fail the protocol.
+A missing usage-only event does not invalidate
   the envelope. Confirm exact event shape and final extraction against
   pinned-version evidence. Unit tests use labelled recorded or synthetic
   fixtures.

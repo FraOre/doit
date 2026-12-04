@@ -65,11 +65,16 @@ if [ "$has_version" = 1 ]; then
 fi
 if [ "$has_help" = 1 ]; then
   if [ "$has_run" = 1 ]; then
-    printf '%s\n' "${FAKE_RUN_HELP:-run help --standalone --format json --model --session --agent --title --archived -- end-of-options --}"
+    printf '%s\n' "${FAKE_RUN_HELP:-  --standalone
+  --format choice    Output format (choices: default, json)
+  --model string
+  --session string
+  --  End of options}"
     exit 0
   fi
   if [ "$has_session" = 1 ]; then
-    printf '%s\n' "${FAKE_SESSION_HELP:-session list help --format json --max-count}"
+    printf '%s\n' "${FAKE_SESSION_HELP:-  --format choice    Output format (choices: table, json)
+  --max-count integer}"
     exit 0
   fi
   echo "help"
@@ -84,7 +89,7 @@ if [ "$has_run" = 1 ]; then
   if [ -n "$FAKE_BANNER_STDOUT" ]; then echo "$FAKE_BANNER_STDOUT"; fi
   if [ -n "$FAKE_BANNER" ]; then echo "$FAKE_BANNER" >&2; fi
   SESS="${FAKE_SESSION:-ses-test-001}"
-  MSG="${FAKE_MESSAGE:-msg-1}"
+  MSG="${FAKE_MESSAGE:-msg_1}"
   # Escape text for embedding in a JSON string.
   esc_text() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\n'; }
   # Pinned 2.4.3 shapes: top-level {type,timestamp,sessionID,part} with
@@ -108,7 +113,7 @@ if [ "$has_run" = 1 ]; then
       emit_finish "$SESS" "s2" 7 3 0 0
       exit 0
       ;;
-    split_text)
+    split_text|ambiguous_suffix)
       # Final envelope split across two part.text deltas plus usage.
       FULL="$FAKE_TEXT"
       LEN=$(printf '%s' "$FULL" | wc -c | tr -d ' ')
@@ -117,8 +122,31 @@ if [ "$has_run" = 1 ]; then
       P1=$(printf '%s' "$FULL" | cut -c1-"$HALF")
       P2=$(printf '%s' "$FULL" | cut -c$((HALF+1))-)
       emit_start "$SESS" "s1"
-      emit_text "$P1" "$SESS" "prt_txt1"
-      emit_text "$P2" "$SESS" "prt_txt1b"
+      if [ "$FAKE_MODE" = split_text ]; then
+        emit_text "$P1" "$SESS" "prt_1_text-0"
+      else
+        emit_text "$P1" "$SESS" "prt_live_final"
+      fi
+      emit_text "$P2" "$SESS" "prt_1_text-0"
+      emit_finish "$SESS" "s1" 10 5 1 1
+      exit 0
+      ;;
+    distinct_text|projected_text|ambiguous_text)
+      emit_start "$SESS" "s1"
+      case "$FAKE_MODE" in
+        distinct_text)
+          emit_text 'Checking the implementation.' "$SESS" 'prt_live_progress'
+          emit_text "$FAKE_TEXT" "$SESS" 'prt_live_final'
+          ;;
+        projected_text)
+          emit_text 'Checking the implementation.' "$SESS" 'prt_1_text-0'
+          emit_text "$FAKE_TEXT" "$SESS" 'prt_1_text-1'
+          ;;
+        ambiguous_text)
+          emit_text 'Checking the implementation.' "$SESS" 'prt_live_progress'
+          emit_text "$FAKE_TEXT" "$SESS" 'prt_1_text-0'
+          ;;
+      esac
       emit_finish "$SESS" "s1" 10 5 1 1
       exit 0
       ;;
@@ -134,6 +162,19 @@ if [ "$has_run" = 1 ]; then
     missing_tail)
       emit_start "$SESS" "s1"
       emit_text "$FAKE_TEXT" "$SESS"
+      exit 0
+      ;;
+    missing_tail_after_usage|unmatched_usage)
+      MSG=msg_prior
+      emit_start "$SESS" 'start-prior'
+      if [ "$FAKE_MODE" = unmatched_usage ]; then MSG=msg_unrelated; fi
+      emit_finish "$SESS" 'finish-observed' 10 5 1 1
+      MSG=msg_final
+      emit_start "$SESS" 'start-final'
+      emit_text "$FAKE_TEXT" "$SESS"
+      if [ "$FAKE_MODE" = unmatched_usage ]; then
+        emit_finish "$SESS" 'finish-final' 7 3 0 0
+      fi
       exit 0
       ;;
     conflicting)
@@ -185,6 +226,13 @@ if [ "$has_run" = 1 ]; then
     malformed)
       echo '{"type": "text",'
       exit 0
+      ;;
+    null_text)
+      printf '{"type":"text","sessionID":"%s","part":{"id":"prt_live","messageID":"%s","type":"text","text":null}}\n' "$SESS" "$MSG"
+      exit 0
+      ;;
+    diagnostic_flood)
+      while :; do printf 'wrapper diagnostic\n'; done
       ;;
     oversized)
       i=0
@@ -401,7 +449,7 @@ func TestOpenCodeAdapter(t *testing.T) {
 			t.Fatalf("missing standalone/model/session must fail preflight before inference")
 		}
 		// JSON support requires explicit json evidence: --format alone is not enough.
-		cfgJSON := baseConfig(fake, map[string]string{"FAKE_RUN_HELP": "run help --standalone --format --model --session --"})
+		cfgJSON := baseConfig(fake, map[string]string{"FAKE_RUN_HELP": "--standalone\n--model string\n--session string\n--format <table>\n--log-style <json>"})
 		if _, err := Preflight(context.Background(), process.New(), cfgJSON, dir, parent); err == nil {
 			t.Fatalf("run help without json must fail preflight")
 		}
@@ -412,10 +460,14 @@ func TestOpenCodeAdapter(t *testing.T) {
 		// Unknown versions require explicit end-of-options evidence.
 		cfgUnknown := baseConfig(fake, map[string]string{
 			"FAKE_VERSION":  "9.9.9",
-			"FAKE_RUN_HELP": "run help --standalone --format json --model --session",
+			"FAKE_RUN_HELP": "--standalone\n--model string\n--session string\n--format <default|json>\nExamples -- unrelated banner",
 		})
 		if _, err := Preflight(context.Background(), process.New(), cfgUnknown, dir, parent); err == nil {
 			t.Fatalf("unknown version without -- must fail closed")
+		}
+		cfgUnknown.Env["FAKE_VERSION"] = "wrapper release 2.4.3\n2.4.3-preview"
+		if _, err := Preflight(context.Background(), process.New(), cfgUnknown, dir, parent); err == nil {
+			t.Fatal("wrapper banner and prerelease cannot inherit the pinned parser evidence")
 		}
 	})
 
@@ -426,7 +478,7 @@ func TestOpenCodeAdapter(t *testing.T) {
 		parent := testParentEnv(t, bin)
 		// Help without "--" still establishes handling via pinned parser evidence
 		// for the pinned 2.4.3 version (standard parser rule).
-		cfg := baseConfig(fake, map[string]string{"FAKE_RUN_HELP": "run help --standalone --format json --model --session"})
+		cfg := baseConfig(fake, map[string]string{"FAKE_RUN_HELP": "--standalone\n--model string\n--session string\n--format choice    Output format (choices: default, json)"})
 		r := process.New()
 		caps, err := Preflight(context.Background(), r, cfg, dir, parent)
 		if err != nil {
@@ -1002,10 +1054,7 @@ func TestOpenCodeAdapter(t *testing.T) {
 		bin := t.TempDir()
 		fake := writeFake(t, bin, "opencode")
 		parent := testParentEnv(t, bin)
-		// Pinned renderer emits only the unseen suffix per text event; the
-		// final envelope is split across two part.text deltas (live plus
-		// reconcile suffix). Keeping only the last fragment would lose the
-		// prefix and fail envelope validation.
+		// Fragments carrying the same part ID can be joined safely.
 		cfg := baseConfig(fake, map[string]string{
 			"FAKE_MODE": "split_text", "FAKE_SESSION": "ses-split-001",
 			"FAKE_TEXT": validEnvelope("alpha", "op-000100", "ready"),
@@ -1016,11 +1065,7 @@ func TestOpenCodeAdapter(t *testing.T) {
 		if res.ErrorKind != KindOK || res.Outcome != "ready" {
 			t.Fatalf("split text must assemble to valid envelope: %+v", res)
 		}
-		if !res.Usage.Incomplete {
-			// s1 carries full usage; incomplete is false only when input and
-			// output present. Here they are present, so complete.
-		}
-		if res.Usage.InputTokens == nil || *res.Usage.InputTokens != 10 {
+		if res.Usage.Incomplete || res.Usage.InputTokens == nil || *res.Usage.InputTokens != 10 {
 			t.Fatalf("split usage input = %+v", res.Usage)
 		}
 	})
@@ -1048,6 +1093,95 @@ func TestOpenCodeAdapter(t *testing.T) {
 		}
 		if res.Usage.OutputTokens == nil || *res.Usage.OutputTokens != 5 {
 			t.Fatalf("partial lower bound output = %+v", res.Usage)
+		}
+	})
+
+	t.Run("logical text identity", func(t *testing.T) {
+		work, bin := t.TempDir(), t.TempDir()
+		fake := writeFake(t, bin, "opencode")
+		parent := testParentEnv(t, bin)
+		for _, mode := range []string{"distinct_text", "projected_text", "ambiguous_text", "ambiguous_suffix"} {
+			t.Run(mode, func(t *testing.T) {
+				cfg := baseConfig(fake, map[string]string{
+					"FAKE_MODE": mode, "FAKE_TEXT": validEnvelope("alpha", "op-000105", "ready"),
+				})
+				runner := process.New()
+				caps := mustPreflight(t, runner, cfg, work, parent)
+				req := baseRequest(work, "alpha", "op-000105", "work", "", parent)
+				res, err := Run(context.Background(), runner, cfg, req, caps, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if mode == "distinct_text" || mode == "projected_text" {
+					if res.ErrorKind != KindOK || res.Outcome != "ready" {
+						t.Fatalf("separate parts in one message must preserve the final envelope: %+v", res)
+					}
+				} else if res.ErrorKind != KindProtocol || res.Outcome != "" || !strings.Contains(res.Detail, "ambiguous") {
+					t.Fatalf("unlinked reconciliation ID must fail closed: %+v", res)
+				}
+			})
+		}
+	})
+
+	t.Run("usage coverage belongs to each message", func(t *testing.T) {
+		work, bin := t.TempDir(), t.TempDir()
+		fake := writeFake(t, bin, "opencode")
+		parent := testParentEnv(t, bin)
+		for _, tc := range []struct {
+			mode          string
+			input, output int64
+		}{
+			{"missing_tail_after_usage", 10, 5},
+			{"unmatched_usage", 17, 8},
+		} {
+			t.Run(tc.mode, func(t *testing.T) {
+				cfg := baseConfig(fake, map[string]string{
+					"FAKE_MODE": tc.mode, "FAKE_TEXT": validEnvelope("alpha", "op-000106", "ready"),
+				})
+				runner := process.New()
+				caps := mustPreflight(t, runner, cfg, work, parent)
+				req := baseRequest(work, "alpha", "op-000106", "work", "", parent)
+				res, err := Run(context.Background(), runner, cfg, req, caps, nil)
+				if err != nil || res.ErrorKind != KindOK || res.Outcome != "ready" {
+					t.Fatalf("usage gap must preserve the envelope: %+v, %v", res, err)
+				}
+				if u := res.Usage; !u.Incomplete || u.InputTokens == nil || *u.InputTokens != tc.input ||
+					u.OutputTokens == nil || *u.OutputTokens != tc.output {
+					t.Fatalf("expected an incomplete %d/%d lower bound: %+v", tc.input, tc.output, u)
+				}
+			})
+		}
+	})
+
+	t.Run("null text cannot persist a session", func(t *testing.T) {
+		work, bin := t.TempDir(), t.TempDir()
+		cfg := baseConfig(writeFake(t, bin, "opencode"), map[string]string{"FAKE_MODE": "null_text"})
+		parent := testParentEnv(t, bin)
+		runner := process.New()
+		caps := mustPreflight(t, runner, cfg, work, parent)
+		req := baseRequest(work, "alpha", "op-000107", "work", "", parent)
+		var observed []string
+		res, err := Run(context.Background(), runner, cfg, req, caps, func(id string) error {
+			observed = append(observed, id)
+			return nil
+		})
+		if err != nil || res.ErrorKind != KindProtocol || len(observed) != 0 || res.SessionID != "" {
+			t.Fatalf("null text supplied session evidence: %+v, %v, observed %v", res, err, observed)
+		}
+	})
+
+	t.Run("diagnostic flood cancels with cleanup", func(t *testing.T) {
+		work, bin := t.TempDir(), t.TempDir()
+		cfg := baseConfig(writeFake(t, bin, "opencode"), map[string]string{"FAKE_MODE": "diagnostic_flood"})
+		parent := testParentEnv(t, bin)
+		runner := process.New()
+		caps := mustPreflight(t, runner, cfg, work, parent)
+		req := baseRequest(work, "alpha", "op-000108", "work", "", parent)
+		req.Deadline = 10 * time.Second
+		res, err := Run(context.Background(), runner, cfg, req, caps, nil)
+		if err != nil || res.ErrorKind != KindTransport || !strings.Contains(res.Detail, "wrapper diagnostics") ||
+			!res.Cancelled || res.TimedOut || res.Cleanup != "confirmed" || runner.Fenced() {
+			t.Fatalf("diagnostic flood must stop through managed cancellation before deadline: %+v, %v", res, err)
 		}
 	})
 

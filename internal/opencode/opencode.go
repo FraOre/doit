@@ -23,13 +23,10 @@
 //     alternative key is accepted for stream events; the validated top-level
 //     session ID is the native session reference and must match the requested
 //     resume ID before the durable observer is invoked.
-//   - Text deltas are carried under part.text with the step identity under
-//     part.id (prt_...), the assistant message under part.messageID and the
-//     kind under part.type. The renderer emits only the unseen suffix per
-//     event, so the final assistant text is the concatenation of successive
-//     part.text fragments in arrival order (live deltas plus the reconcile
-//     suffix). Only top-level "text" events with part.type "text" contribute;
-//     "reasoning" never forms the envelope.
+//   - Text fragments belong to an assistant message and an emitted part ID.
+//     Reconciliation can emit a different ID for the same logical part. The
+//     CLI omits the live ordinal, so an ambiguous final projected part cannot
+//     be joined to a live part. See testdata/pinned-2.4.3-parser.txt.
 //   - "step_finish" optionally carries per-step usage under part.tokens with
 //     the pinned TokenUsage.Info shape {input, output, reasoning,
 //     cache:{read,write}} and the step identity under part.id. Deduplication
@@ -47,17 +44,10 @@
 //     ID match to the approved worktree directory and to the same wrapper and
 //     profile used for the paid turn, and rejects ambiguous (duplicate-ID)
 //     records.
-//   - End-of-options uses the standard parser rule where "--" terminates
-//     option parsing. It is established with an inference-free local probe
-//     (run --help containing a standalone "--" token) or, for the pinned
-//     2.4.3 version only, with the pinned parser fixture (commands.ts: run
-//     message is a variadic positional and format accepts json; session list
-//     format accepts json; effect/cli terminates option parsing at "--").
-//     Unknown versions require explicit "--" evidence and otherwise fail
-//     closed. The prompt is always passed as one UTF-8 argument after "--".
-//   - JSON support requires evidence that "json" is an accepted value of the
-//     "--format" flag in both run and session help (a bare "--format" with
-//     "table" plus an unrelated "--json-log" elsewhere is not enough).
+//   - Effect 4.1.0 forwards operands after "--" to the active subcommand.
+//     The pinned lexer and parser evidence is documented in testdata.
+//     Other versions require explicit end-of-options help. JSON must be
+//     listed on the "--format" declaration in both commands' help.
 package opencode
 
 import (
@@ -203,7 +193,7 @@ type Capabilities struct {
 	EndOfOptionsViaPinned bool
 }
 
-var semverRe = regexp.MustCompile(`\d+\.\d+\.\d+`)
+var versionLine = regexp.MustCompile(`(?m)^[ \t]*v?(\d+\.\d+\.\d+(?:[-+][\w.+-]+)?)[ \t\r]*$`)
 
 // RenderModel renders provider/model[#variant] and rejects an embedded
 // variant combined with a separate reasoning setting.
@@ -475,11 +465,11 @@ func ProbeVersion(ctx context.Context, runner *process.Runner, cfg Config, workD
 	if !res.Exited || res.ExitCode != 0 {
 		return "", "", fmt.Errorf("opencode: version probe exit %d", res.ExitCode)
 	}
-	combined := string(res.Stdout) + "\n" + string(res.Stderr)
-	m := semverRe.FindString(combined)
-	if m == "" {
+	matches := versionLine.FindAllStringSubmatch(string(res.Stdout)+"\n"+string(res.Stderr), -1)
+	if len(matches) != 1 {
 		return "", "opencode: unknown version (unparseable version output)", nil
 	}
+	m := matches[0][1]
 	if m != PinnedVersion {
 		return m, fmt.Sprintf("opencode: unknown version %s (baseline %s)", m, PinnedVersion), nil
 	}
@@ -721,11 +711,8 @@ func ProbeSessionList(ctx context.Context, runner *process.Runner, cfg Config, w
 // "--format" in both run and session help (a bare "--format" with "table"
 // plus an unrelated "--json-log" elsewhere is not enough) and a successful
 // local JSON listing probe through the same wrapper, worktree and profile.
-// End-of-options requires a standalone "--" token in run help (inference-free
-// local probe over help fields), except for the pinned 2.4.3 version which
-// may rely on the pinned parser fixture (commands.ts: run message is variadic
-// and format accepts json; effect/cli terminates option parsing at "--");
-// unknown versions without explicit evidence fail closed.
+// End-of-options requires an explicit declaration in run help or the
+// verified parser dependency shipped with the pinned release.
 func Preflight(ctx context.Context, runner *process.Runner, cfg Config, workDir string, parentEnv []string) (Capabilities, error) {
 	var caps Capabilities
 	version, warning, err := ProbeVersion(ctx, runner, cfg, workDir, parentEnv)
@@ -750,21 +737,11 @@ func Preflight(ctx context.Context, runner *process.Runner, cfg Config, workDir 
 	caps.SupportsModel = strings.Contains(runHelp, "--model")
 	caps.SupportsSession = strings.Contains(runHelp, "--session")
 	caps.SupportsSessionList = sessHasJSON && strings.Contains(sessionHelp, "--max-count")
-	// End-of-options: inference-free local probe is a standalone "--" token
-	// in run help (hasEndOfOptionsToken splits fields and looks for an exact
-	// token, so "--standalone" does not count). Only the pinned version may
-	// fall back to the pinned parser fixture; the fixture string documents
-	// the authoritative commands.ts evidence and is referenced here so the
-	// fallback is tied to pinned source rather than a bare version check.
-	hasDashDash := hasEndOfOptionsToken(runHelp)
-	if hasDashDash {
-		caps.SupportsEndOfOptions = true
-	} else if version == PinnedVersion && len(pinnedParserEvidence) > 0 {
-		caps.SupportsEndOfOptions = true
-		caps.EndOfOptionsViaPinned = true
-	} else {
-		caps.SupportsEndOfOptions = false
-	}
+	// See testdata/pinned-2.4.3-parser.txt for the lockfile integrity and the
+	// Effect 4.1.0 lexer and recursive subcommand parser source locations.
+	documentsEndOfOptions := endOfOptionsDeclaration.MatchString(ansiStyle.ReplaceAllString(runHelp, ""))
+	caps.EndOfOptionsViaPinned = !documentsEndOfOptions && version == PinnedVersion
+	caps.SupportsEndOfOptions = documentsEndOfOptions || caps.EndOfOptionsViaPinned
 	var missing []string
 	if !caps.SupportsStandalone {
 		missing = append(missing, "standalone mode")
@@ -900,41 +877,23 @@ var recognizedTypes = map[string]bool{
 
 // streamState accumulates one invocation's observations locally.
 type streamState struct {
-	sessions   []string
-	seen       map[string]bool
-	seenParts  map[string]bool
-	seenStarts map[string]bool
-	inputSum   int64
-	outputSum  int64
-	cachedSum  int64
-	reasonSum  int64
-	hasInput   bool
-	hasOutput  bool
-	hasCached  bool
-	hasReason  bool
-	incomplete bool
-	// textByMessage assembles the final logical text part per assistant
-	// message. The pinned 2.4.3 renderer emits only the unseen suffix per
-	// text event and groups live plus reconcile fragments by the logical key
-	// (kind, messageID, ordinal); the emitted JSON carries messageID but not
-	// the ordinal, while the reconcile part ID (prt_<msg>_text-N) differs
-	// from the live part ID (prt_<evt>). Grouping suffixes by messageID
-	// merges live and reconcile fragments for the same logical message while
-	// keeping an earlier progress message (different messageID) separate from
-	// the later envelope. Only top-level "text" events contribute.
-	textByMessage map[string]string
-	textOrder     []string
-	textSeen      map[string]bool
-	lastTextKey   string
-	// completeFinishByKey records message keys (messageID when present,
-	// else part ID) that observed at least one complete step_finish with
-	// input and output usage. completeFinishCount counts distinct complete
-	// finishes. Comparing distinct starts against complete finishes detects
-	// a final step whose entire step_finish is absent.
-	completeFinishByKey map[string]bool
-	completeFinishCount int
-	hasText             bool
-	terminal            *terminalError
+	sessions       []string
+	seen           map[string]bool
+	seenParts      map[string]bool
+	inputSum       int64
+	outputSum      int64
+	cachedSum      int64
+	reasonSum      int64
+	hasInput       bool
+	hasOutput      bool
+	hasCached      bool
+	hasReason      bool
+	incomplete     bool
+	text           map[textPartID][]byte
+	lastText       textPartID
+	pendingUsage   map[string]bool
+	completedUsage map[string]bool
+	terminal       *terminalError
 	// terminalType carries the structured error.type for classification.
 	diagnLines int
 	diagnBytes int64
@@ -945,6 +904,30 @@ type terminalError struct {
 	message string
 	errType string
 	session string
+}
+
+type textPartID struct {
+	message string
+	part    string
+}
+
+var projectedTextOrdinal = regexp.MustCompile(`^(0|[1-9][0-9]*)$`)
+
+func (id textPartID) projected() bool {
+	prefix := "prt_" + strings.TrimPrefix(id.message, "msg_") + "_text-"
+	ordinal, ok := strings.CutPrefix(id.part, prefix)
+	return ok && projectedTextOrdinal.MatchString(ordinal)
+}
+
+func (s *streamState) expectUsage(message string) {
+	if message == "" {
+		s.incomplete = true
+	} else if !s.completedUsage[message] {
+		if s.pendingUsage == nil {
+			s.pendingUsage = make(map[string]bool)
+		}
+		s.pendingUsage[message] = true
+	}
 }
 
 func (s *streamState) observeSession(id string) {
@@ -973,59 +956,20 @@ func extractPartObject(m map[string]json.RawMessage) (map[string]json.RawMessage
 	return inner, true
 }
 
-// extractTextFragment returns the canonical part.text delta with its part.id
-// and messageID. Only the pinned shape is accepted; legacy top-level text is
-// tolerated for older fixtures.
-func extractTextFragment(m map[string]json.RawMessage) (text, partID, messageID string, ok bool) {
-	if inner, has := extractPartObject(m); has {
-		var t, pid, mid string
-		hasText := false
-		if r, ok := inner["text"]; ok {
-			if err := json.Unmarshal(r, &t); err == nil {
-				hasText = true
-			} else {
-				return "", "", "", false
-			}
-		} else {
-			return "", "", "", false
-		}
-		if r, ok := inner["id"]; ok {
-			_ = json.Unmarshal(r, &pid)
-		}
-		// Legacy step identity inside part.
-		if pid == "" {
-			for _, k := range []string{"partID", "stepID"} {
-				if r, ok := inner[k]; ok {
-					var s string
-					if err := json.Unmarshal(r, &s); err == nil && s != "" {
-						pid = s
-						break
-					}
-				}
-			}
-		}
-		if r, ok := inner["messageID"]; ok {
-			_ = json.Unmarshal(r, &mid)
-		}
-		if r, ok := inner["type"]; ok {
-			var kind string
-			if err := json.Unmarshal(r, &kind); err == nil && kind != "" && kind != "text" {
-				return "", "", "", false
-			}
-		}
-		_ = hasText
-		return t, pid, mid, true
+// extractTextFragment requires the native text part shape. A nil string
+// pointer detects JSON null as well as an absent field.
+func extractTextFragment(m map[string]json.RawMessage) (string, textPartID, bool) {
+	var part struct {
+		ID        string  `json:"id"`
+		MessageID string  `json:"messageID"`
+		Type      string  `json:"type"`
+		Text      *string `json:"text"`
 	}
-	// Legacy fallback: top-level text/content/message.
-	for _, k := range []string{"text", "content", "message"} {
-		if raw, ok := m[k]; ok {
-			var s string
-			if err := json.Unmarshal(raw, &s); err == nil {
-				return s, legacyPartID(m), "", true
-			}
-		}
+	if err := json.Unmarshal(m["part"], &part); err != nil || part.Text == nil || part.Type != "text" ||
+		!validSessionID(part.ID) || !validSessionID(part.MessageID) {
+		return "", textPartID{}, false
 	}
-	return "", "", "", false
+	return *part.Text, textPartID{message: part.MessageID, part: part.ID}, true
 }
 
 func legacyPartID(m map[string]json.RawMessage) string {
@@ -1094,23 +1038,6 @@ func extractPartMessageID(m map[string]json.RawMessage) string {
 	return ""
 }
 
-// textGroupKey groups live plus reconcile suffixes for one logical text
-// part. The renderer keys by (kind, messageID, ordinal); the emitted JSON
-// carries messageID but not the ordinal, while the reconcile part ID
-// (prt_<msg>_text-N) differs from the live part ID (prt_<evt>). Grouping by
-// messageID merges live and reconcile fragments for the same logical message
-// while keeping distinct assistant messages separate. When messageID is
-// absent (legacy fixtures) the part ID distinguishes groups.
-func textGroupKey(messageID, partID string) string {
-	if strings.TrimSpace(messageID) != "" {
-		return "msg\x00" + messageID
-	}
-	if strings.TrimSpace(partID) != "" {
-		return "part\x00" + partID
-	}
-	return "msg\x00__default__"
-}
-
 // validateStreamObject is the single shared frame validator for observation
 // and result parsing. It reports the event type and canonical session ID and
 // whether the frame is trustworthy for durable observation. Text frames
@@ -1140,8 +1067,8 @@ func validateStreamObject(obj map[string]json.RawMessage) (typ, sess string, tru
 	}
 	switch t {
 	case "text":
-		if _, _, _, ok := extractTextFragment(obj); !ok {
-			return t, s, false, "protocol: text event is missing text"
+		if _, _, ok := extractTextFragment(obj); !ok {
+			return t, s, false, "protocol: invalid text part (expected identity and string text)"
 		}
 		return t, s, true, ""
 	case "error":
@@ -1154,98 +1081,38 @@ func validateStreamObject(obj map[string]json.RawMessage) (typ, sess string, tru
 	}
 }
 
-// formatAcceptsJSON reports whether help output shows "json" as an accepted
-// value of the "--format" flag. It requires a discrete "json" token within
-// proximity (120 bytes) of a "--format" occurrence, so "--format table" plus
-// an unrelated "--json-log" elsewhere fails while "--format json" and
-// "--format <default|json>" pass. A "json" embedded in "--json-log" is
-// rejected because the surrounding hyphens disqualify the boundary.
+var (
+	formatDeclaration       = regexp.MustCompile(`^--format[ \t]+(<[a-z]+(?:[|,][ \t]*[a-z]+)*>|[a-z]+)(?:[ \t]{2,}(.*))?$`)
+	formatChoices           = regexp.MustCompile(`\(choices:[ \t]*([a-z]+(?:,[ \t]*[a-z]+)*)\)$`)
+	ansiStyle               = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+	endOfOptionsDeclaration = regexp.MustCompile(`(?mi)^[ \t]*--[ \t]+(?:end of options|end-of-options|terminate option parsing|stop option parsing)\b`)
+)
+
+// Effect renders the flag, its type and a description ending in a choices
+// list on the same row. Also accept explicit literal declarations in help
+// from other versions. Tokens on other rows or in ordinary prose are inert.
 func formatAcceptsJSON(help string) bool {
-	lower := strings.ToLower(help)
-	for idx := 0; ; {
-		pos := strings.Index(lower[idx:], "--format")
-		if pos < 0 {
-			return false
-		}
-		abs := idx + pos
-		end := abs + len("--format") + 120
-		if end > len(lower) {
-			end = len(lower)
-		}
-		window := lower[abs:end]
-		// Strip the leading "--format" itself before searching for json.
-		rest := window[len("--format"):]
-		if hasDiscreteJSONValue(rest) {
-			return true
-		}
-		idx = abs + len("--format")
-		if idx >= len(lower) {
-			return false
-		}
-	}
-}
-
-func hasDiscreteJSONValue(s string) bool {
-	for i := 0; i+4 <= len(s); i++ {
-		if s[i:i+4] != "json" {
+	for _, line := range strings.Split(ansiStyle.ReplaceAllString(help, ""), "\n") {
+		row := formatDeclaration.FindStringSubmatch(strings.TrimSpace(line))
+		if row == nil {
 			continue
 		}
-		var before byte
-		hasBefore := i > 0
-		if hasBefore {
-			before = s[i-1]
+		values := strings.Trim(row[1], "<>")
+		if row[1] == "choice" {
+			choices := formatChoices.FindStringSubmatch(row[2])
+			if choices == nil {
+				continue
+			}
+			values = choices[1]
 		}
-		after := byte(0)
-		hasAfter := i+4 < len(s)
-		if hasAfter {
-			after = s[i+4]
-		}
-		if hasBefore && isFormatValueChar(before) {
-			continue
-		}
-		if hasAfter && isFormatValueChar(after) {
-			continue
-		}
-		return true
-	}
-	return false
-}
-
-func isFormatValueChar(c byte) bool {
-	if c >= 'a' && c <= 'z' {
-		return true
-	}
-	if c >= '0' && c <= '9' {
-		return true
-	}
-	if c == '_' || c == '-' {
-		return true
-	}
-	return false
-}
-
-// hasEndOfOptionsToken is the inference-free local probe for "--"
-// handling: it scans help fields for a standalone "--" token. A bare
-// "--standalone" contains "--" but is not a marker, so fields are split and
-// compared exactly.
-func hasEndOfOptionsToken(help string) bool {
-	for _, f := range strings.Fields(help) {
-		if f == "--" {
-			return true
+		for _, value := range strings.FieldsFunc(values, func(r rune) bool { return r == '|' || r == ',' }) {
+			if strings.TrimSpace(value) == "json" {
+				return true
+			}
 		}
 	}
 	return false
 }
-
-// pinnedParserEvidence documents the pinned 2.4.3 parser fixture (see
-// testdata/pinned-2.4.3-parser.txt). The authoritative source is
-// packages/cli/src/commands/commands.ts: run uses format
-// Flag.Literals(["default","json"]) with a variadic message positional
-// (passed after "--"), and session list uses format
-// Flag.Literals(["table","json"]) with --max-count. Effect/cli terminates
-// option parsing at a standalone "--", so the pinned version supports
-// end-of-options even when its help text omits the marker.
-const pinnedParserEvidence = "pinned-2.4.3: run format=[default,json] message=variadic; session list format=[table,json]; end-of-options=-- terminates option parsing"
 
 // extractError returns the structured native error message and type.
 // The pinned shape is error:{type,message}; error.code is accepted as a
@@ -1399,67 +1266,33 @@ func parseStreamLine(line []byte, st *streamState) (fatal string) {
 	}
 	st.observeSession(sess)
 	switch typ {
-	case "step_start", "tool_use":
-		if typ == "step_start" {
-			part := extractPartID(obj)
-			key := sess + "\x00" + part
-			if st.seenStarts == nil {
-				st.seenStarts = map[string]bool{}
-			}
-			if part != "" {
-				if !st.seenStarts[key] {
-					st.seenStarts[key] = true
-				}
-			} else {
-				mid := extractPartMessageID(obj)
-				fallback := sess + "\x00msg\x00" + mid + "\x00" + typ + "\x00" + fmt.Sprint(len(st.seenStarts))
-				if !st.seenStarts[fallback] {
-					st.seenStarts[fallback] = true
-				}
-			}
-		}
-		return ""
-	case "reasoning":
-		// Reasoning deltas never form the developer envelope.
+	case "step_start", "tool_use", "reasoning":
+		st.expectUsage(extractPartMessageID(obj))
 		return ""
 	case "text":
-		frag, partID, messageID, ok := extractTextFragment(obj)
-		if !ok {
-			return "protocol: text event is missing text"
+		frag, id, _ := extractTextFragment(obj) // validated before observing the session
+		if st.text == nil {
+			st.text = make(map[textPartID][]byte)
 		}
-		// The renderer emits only the unseen suffix per event; the final
-		// logical text part is the concatenation of suffixes for the same
-		// message key (live deltas plus the reconcile suffix, whose part ID
-		// differs from the live ID). Grouping by message keeps an earlier
-		// progress message separate from the later envelope.
-		gk := textGroupKey(messageID, partID)
-		if st.textByMessage == nil {
-			st.textByMessage = map[string]string{}
-		}
-		if st.textSeen == nil {
-			st.textSeen = map[string]bool{}
-		}
-		if !st.textSeen[gk] {
-			st.textSeen[gk] = true
-			st.textOrder = append(st.textOrder, gk)
-		}
-		st.textByMessage[gk] += frag
-		st.lastTextKey = gk
-		st.hasText = true
+		st.text[id] = append(st.text[id], frag...)
+		st.lastText = id
+		st.expectUsage(id.message)
 		return ""
 	case "step_finish":
 		toks := extractTokens(obj)
 		part := extractPartID(obj)
-		key := sess + "\x00" + part
-		if part != "" {
-			if st.seenParts == nil {
-				st.seenParts = map[string]bool{}
-			}
-			if st.seenParts[key] {
-				return ""
-			}
-			st.seenParts[key] = true
+		if part == "" {
+			st.incomplete = true
+			return ""
 		}
+		key := sess + "\x00" + part
+		if st.seenParts == nil {
+			st.seenParts = map[string]bool{}
+		}
+		if st.seenParts[key] {
+			return ""
+		}
+		st.seenParts[key] = true
 		if toks == nil {
 			st.incomplete = true
 			return ""
@@ -1502,13 +1335,16 @@ func parseStreamLine(line []byte, st *streamState) (fatal string) {
 			st.incomplete = true
 		}
 		if complete {
-			st.completeFinishCount++
 			mid := extractPartMessageID(obj)
-			ck := textGroupKey(mid, part)
-			if st.completeFinishByKey == nil {
-				st.completeFinishByKey = map[string]bool{}
+			if mid == "" {
+				st.incomplete = true
+			} else {
+				if st.completedUsage == nil {
+					st.completedUsage = map[string]bool{}
+				}
+				st.completedUsage[mid] = true
+				delete(st.pendingUsage, mid)
 			}
-			st.completeFinishByKey[ck] = true
 		}
 		return ""
 	case "error":
@@ -1978,9 +1814,6 @@ func Run(ctx context.Context, runner *process.Runner, cfg Config, req Request, c
 			} else {
 				out.Detail = boundedDetail("opencode: " + fatal)
 			}
-			if len(st.seenStarts) > st.completeFinishCount {
-				st.incomplete = true
-			}
 			fillUsage(&out, st)
 			if len(st.sessions) == 1 {
 				out.SessionID = st.sessions[0]
@@ -1992,12 +1825,6 @@ func Run(ctx context.Context, runner *process.Runner, cfg Config, req Request, c
 		out.ErrorKind = KindTransport
 		out.Detail = boundedDetail("opencode: output-limit: parsed output exceeds 32 MiB")
 		return out, nil
-	}
-	// A started step without a complete finish leaves coverage partial even
-	// when earlier steps carried usage. Record it here so every subsequent
-	// usage report carries the lower-bound flag.
-	if len(st.seenStarts) > st.completeFinishCount {
-		st.incomplete = true
 	}
 	// Session evidence: exactly one valid ID, matching resume when required.
 	if len(st.sessions) == 0 {
@@ -2060,34 +1887,33 @@ func Run(ctx context.Context, runner *process.Runner, cfg Config, req Request, c
 	}
 	// Require zero exit (checked), confirmed cleanup (checked) and matching
 	// session (checked) before using the assembled assistant text.
-	if !st.hasText {
+	if len(st.text) == 0 {
 		out.ErrorKind = KindProtocol
 		out.Detail = boundedDetail("opencode: missing final assistant text")
 		fillUsage(&out, st)
 		return out, nil
 	}
-	// The final envelope comes from the last logical text part: suffixes for
-	// the same message key (live plus reconcile, whose part ID differs from
-	// the live ID) are concatenated during parsing, while an earlier progress
-	// message (different message key) stays separate. When the final text
-	// message never observed a complete finish, coverage is partial.
-	finalText := ""
-	if st.lastTextKey != "" {
-		finalText = st.textByMessage[st.lastTextKey]
-		if !st.completeFinishByKey[st.lastTextKey] {
-			st.incomplete = true
+	// Projected IDs encode the ordinal. Live IDs encode an event ID and
+	// never expose their ordinal. If both kinds occur in the same final
+	// message, the final projected text may be a suffix of an earlier part.
+	if st.lastText.projected() {
+		for id := range st.text {
+			if id.message == st.lastText.message && !id.projected() {
+				out.ErrorKind = KindProtocol
+				out.Detail = "opencode: final text has ambiguous live and reconciliation part identity"
+				fillUsage(&out, st)
+				return out, nil
+			}
 		}
-	} else if len(st.textOrder) > 0 {
-		finalText = st.textByMessage[st.textOrder[len(st.textOrder)-1]]
-		st.incomplete = true
 	}
+	finalText := st.text[st.lastText]
 	if len(finalText) > MaxEnvelopeBytes {
 		out.ErrorKind = KindProtocol
 		out.Detail = boundedDetail("opencode: developer envelope exceeds 16 KiB")
 		fillUsage(&out, st)
 		return out, nil
 	}
-	outcome, summary, blockReason, verr := validateEnvelope([]byte(finalText), req.TaskID, req.OpID)
+	outcome, summary, blockReason, verr := validateEnvelope(finalText, req.TaskID, req.OpID)
 	if verr != nil {
 		out.ErrorKind = KindProtocol
 		out.Detail = boundedDetail("opencode: invalid implementation payload: " + shortErr(verr))
@@ -2122,7 +1948,7 @@ func fillUsage(out *Result, st *streamState) {
 		v := st.reasonSum
 		out.Usage.ReasoningTokens = &v
 	}
-	out.Usage.Incomplete = st.incomplete || !st.hasInput || !st.hasOutput
+	out.Usage.Incomplete = st.incomplete || len(st.pendingUsage) != 0 || !st.hasInput || !st.hasOutput
 }
 
 func boundedDetail(s string) string {
