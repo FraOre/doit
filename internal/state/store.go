@@ -685,13 +685,37 @@ func checkSameOperationBinding(prevOp, nextOp *Operation) error {
 	if nextOp.ExpectedOld != prevOp.ExpectedOld || nextOp.ExpectedNew != prevOp.ExpectedNew {
 		return fmt.Errorf("state: operation %d must retain its expected tips", nextOp.Seq)
 	}
+	if nextOp.Attempt != prevOp.Attempt {
+		return fmt.Errorf("state: operation %d must retain its attempt", nextOp.Seq)
+	}
+	if (prevOp.PID != 0 && nextOp.PID != prevOp.PID) || (prevOp.PGID != 0 && nextOp.PGID != prevOp.PGID) {
+		return fmt.Errorf("state: operation %d must retain its started process identity", nextOp.Seq)
+	}
 	if !slices.Equal(nextOp.GateOpSeqs, prevOp.GateOpSeqs) {
 		return fmt.Errorf("state: operation %d must retain its gate references", nextOp.Seq)
 	}
 	if !uint64PtrEqual(nextOp.ReviewOpSeq, prevOp.ReviewOpSeq) {
 		return fmt.Errorf("state: operation %d must retain its review reference", nextOp.Seq)
 	}
+	if !validGitProcessAdvance(prevOp.GitProcesses, nextOp.GitProcesses) {
+		return fmt.Errorf("state: operation %d must retain its Git process evidence", nextOp.Seq)
+	}
 	return nil
+}
+
+func validGitProcessAdvance(previous, next []GitProcess) bool {
+	if slices.Equal(previous, next) {
+		return true
+	}
+	if len(previous) == 0 || previous[len(previous)-1].Cleanup == CleanupConfirmed {
+		return len(next) == len(previous)+1 && slices.Equal(previous, next[:len(previous)]) && next[len(previous)].Cleanup == ""
+	}
+	if len(next) != len(previous) || !slices.Equal(previous[:len(previous)-1], next[:len(next)-1]) {
+		return false
+	}
+	old, updated := previous[len(previous)-1], next[len(next)-1]
+	return old.Cleanup == "" && updated.Cleanup != "" &&
+		old.PID == updated.PID && old.PGID == updated.PGID && old.Command == updated.Command
 }
 
 // checkReservationAdvance enforces atomic paid reservations: a new paid
@@ -865,6 +889,12 @@ func operationMatchesResult(op *Operation, res Result) error {
 	}
 	if op.Candidate != "" && res.Candidate != op.Candidate {
 		return fmt.Errorf("state: result %d does not match operation candidate", op.Seq)
+	}
+	if op.Attempt != "" && res.Attempt != op.Attempt {
+		return fmt.Errorf("state: result %d does not match operation attempt", op.Seq)
+	}
+	if !slices.Equal(op.GitProcesses, res.GitProcesses) {
+		return fmt.Errorf("state: result %d does not match its Git process evidence", op.Seq)
 	}
 	return nil
 }

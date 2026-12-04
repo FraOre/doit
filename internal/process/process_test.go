@@ -277,7 +277,6 @@ func TestProcessGroupLifecycle(t *testing.T) {
 			err error
 		}
 		done := make(chan runOut, 1)
-		start := time.Now()
 		go func() {
 			res, err := r.Run(ctx, Spec{
 				Path: script, Args: []string{dir}, Dir: dir,
@@ -294,6 +293,7 @@ func TestProcessGroupLifecycle(t *testing.T) {
 		// Streams were closed before the trap was installed, so the
 		// drain is already complete here; cancellation now must still
 		// honor the full TERM grace.
+		start := time.Now()
 		cancel()
 		var out runOut
 		select {
@@ -330,6 +330,31 @@ func TestProcessGroupLifecycle(t *testing.T) {
 		}
 		if elapsed > 8*time.Second {
 			t.Fatalf("cleanup exceeded its bound: %v", elapsed)
+		}
+	})
+
+	t.Run("leader exits during start observation", func(t *testing.T) {
+		dir := t.TempDir()
+		script := writeScript(t, "instant-exit.sh", "#!/bin/sh\nexit 0\n")
+		r := New()
+		observed := false
+		res, err := r.Run(context.Background(), Spec{
+			Path: script, Dir: dir, Env: testEnv(t, nil, nil), Timeout: 5 * time.Second,
+			OnStart: func(pid int) {
+				watch, exited, err := newExitWatch(pid)
+				if err != nil {
+					t.Errorf("observe start: %v", err)
+					return
+				}
+				if watch != nil {
+					defer watch.close()
+					exited = watch.exited(2 * time.Second)
+				}
+				observed = exited
+			},
+		})
+		if err != nil || !observed || !res.Exited || res.ExitCode != 0 || !res.SafeHandoff() {
+			t.Fatalf("exit during start callback did not settle: observed=%t result=%+v err=%v", observed, res, err)
 		}
 	})
 

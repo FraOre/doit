@@ -1,10 +1,32 @@
 package controller
 
-// DeveloperAction Fake developer and reviewer harnesses drive the single-task loop without
-// paid inference. Each step scripts one invocation's worktree effects,
-// structured output, session identity and usage observations. Raw fields
-// override structured rendering to exercise malformed and stale cases.
-type DeveloperAction func(workDir string) error
+import (
+	"slices"
+
+	"github.com/FraOre/doit/internal/validate"
+)
+
+// DeveloperRequest is the approved context consumed by a simulated turn.
+type DeveloperRequest struct {
+	WorkDir     string
+	Task        validate.Task
+	Handoff     *Handoff
+	GateFailure string
+	ResumeID    string
+}
+
+type DeveloperAction func(DeveloperRequest) error
+
+func copyTask(task validate.Task) validate.Task {
+	task.DependsOn = slices.Clone(task.DependsOn)
+	task.AcceptanceCriteria = slices.Clone(task.AcceptanceCriteria)
+	task.Constraints = slices.Clone(task.Constraints)
+	task.Verification = slices.Clone(task.Verification)
+	for i := range task.Verification {
+		task.Verification[i].Argv = slices.Clone(task.Verification[i].Argv)
+	}
+	return task
+}
 
 type DeveloperStep struct {
 	Session      string
@@ -44,20 +66,10 @@ type ReviewStep struct {
 	SimulateLaunchErr bool
 }
 
-// FakeDeveloper queues scripted developer (and lead) turns in order. The
-// controller records the correction context it delivers to each fresh
-// invocation so tests can prove complete handoff delivery.
+// FakeDeveloper queues scripted developer and lead turns in order.
 type FakeDeveloper struct {
 	Steps []DeveloperStep
 	next  int
-	// ReceivedHandoffs records the handoff delivered to each executed turn
-	// in order. A nil entry means no handoff (initial implementation).
-	ReceivedHandoffs []Handoff
-	// ReceivedHasHandoff marks which turns received a handoff.
-	ReceivedHasHandoff []bool
-	// ReceivedGateFailures records the gate failure diagnostics delivered
-	// to each turn.
-	ReceivedGateFailures []string
 }
 
 // FakeReviewer queues scripted review turns in order.

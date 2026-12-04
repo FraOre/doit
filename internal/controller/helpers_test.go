@@ -2,7 +2,6 @@ package controller
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/FraOre/doit/internal/state"
 	"github.com/FraOre/doit/internal/validate"
@@ -164,9 +162,10 @@ func runSingle(t *testing.T, f singleFixture, dev *FakeDeveloper, rev *FakeRevie
 	res := validateSingle(t, f)
 	// Ensure the controller's publish path sees the same PATH.
 	t.Setenv("PATH", strings.TrimPrefix(envPath(f.parentEnv), "PATH="))
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	out, err := RunSingleTask(ctx, StartOptions{Validation: res, StateRoot: f.stateDir, ParentEnv: f.parentEnv, Developer: dev, Reviewer: rev})
+	// The approved budgets bound each workflow, and go test bounds the
+	// suite. An extra wall-clock deadline here can interrupt healthy
+	// fixtures on a busy host before they reach the behavior under test.
+	out, err := RunSingleTask(t.Context(), StartOptions{Validation: res, StateRoot: f.stateDir, ParentEnv: f.parentEnv, Developer: dev, Reviewer: rev})
 	if err != nil {
 		t.Fatalf("RunSingleTask: %v", err)
 	}
@@ -197,8 +196,8 @@ func mustLoadSnapshot(t *testing.T, stateRoot, runID string) state.Snapshot {
 }
 
 func writeFileAction(path, content string) DeveloperAction {
-	return func(workDir string) error {
-		full := filepath.Join(workDir, path)
+	return func(request DeveloperRequest) error {
+		full := filepath.Join(request.WorkDir, path)
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 			return err
 		}

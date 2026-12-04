@@ -101,6 +101,7 @@ state. The canonical native home/store selectors are checked across resume.
   },
   "limits": {
     "development_attempts": 3,
+    "technical_lead_corrections": 2,
     "review_cycles": 2,
     "agent_timeout": "20m",
     "verification_timeout": "5m",
@@ -110,6 +111,11 @@ state. The canonical native home/store selectors are checked across resume.
     "reviewer_invocations": 15,
     "developer_tokens": null,
     "reviewer_tokens": null
+  },
+  "sessions": {
+    "developer": "fresh",
+    "review": "reuse",
+    "lead_implementation": "fresh"
   }
 }
 ```
@@ -148,9 +154,9 @@ state. The canonical native home/store selectors are checked across resume.
 
 ### MVP-06 correction limits
 
-MVP-06 will use the existing `development_attempts` limit for initial
+MVP-06 uses the existing `development_attempts` limit for initial
 implementation plus ordinary corrections. The default of three permits
-two ordinary corrections. MVP-06 will add `technical_lead_corrections` to
+two ordinary corrections. MVP-06 adds `technical_lead_corrections` to
 the approved limits with a default of two. Lead correction turns share the
 existing `reviewer_invocations` and `reviewer_tokens` limits with review.
 The `review_cycles` limit still caps review requests. Its default can
@@ -159,11 +165,19 @@ full path need enough budget for independent review after corrections.
 
 ### MVP-06 session policies
 
-Approved configuration will select fresh or task-local reuse by invocation
+The optional `sessions` object selects `fresh` or `reuse` by invocation
 purpose. Developer turns default to fresh sessions, including corrections.
-Technical lead review defaults to task-local reuse. Implementation and
+Technical lead review defaults to task-local reuse, including a separate
+review context after takeover. Lead implementation defaults to fresh. Implementation and
 review sessions are separate even after a policy override. Session policy
 is part of the approval inputs and applies across interruption and resume.
+
+The MVP-06 simulated developer receives a typed request with the approved
+task, session selection and any complete correction handoff or bounded
+gate diagnostics. Git process identity and cleanup are recorded per
+subprocess under the workspace or publication operation. The paid review
+result is durable before Git verifies the review checkout. Only a verdict
+with a passing checkout check can authorize a correction or publication.
 
 ## Controls, state and exit status
 

@@ -160,9 +160,10 @@ const (
 	maxCleanupDetail = 4 << 10
 	maxSessionID     = 256
 	maxPathLen       = 4096
-	maxRefs          = 4096
+	maxRefs          = 8192
 	maxHistory       = 4096
 	maxGateOps       = 64
+	maxGitProcesses  = 64
 	maxMapEntries    = 1024
 	maxTimeoutMs     = int64(7 * 24 * time.Hour / time.Millisecond)
 )
@@ -268,6 +269,7 @@ type RoleUsage struct {
 	InputTokens  int64 `json:"input_tokens"`
 	OutputTokens int64 `json:"output_tokens"`
 	CachedTokens int64 `json:"cached_tokens"`
+	Incomplete   bool  `json:"incomplete,omitempty"`
 }
 
 // GateEvidence binds a verification outcome to its installed result artifact.
@@ -281,40 +283,56 @@ type GateEvidence struct {
 
 // VerdictEvidence binds a review verdict to its installed result artifact.
 type VerdictEvidence struct {
-	OpSeq     uint64 `json:"op_seq"`
-	TaskID    string `json:"task_id"`
-	Verdict   string `json:"verdict"`
-	Candidate string `json:"candidate,omitempty"`
-	ResultSeq uint64 `json:"result_seq"`
+	OpSeq            uint64 `json:"op_seq"`
+	TaskID           string `json:"task_id"`
+	Verdict          string `json:"verdict"`
+	Candidate        string `json:"candidate,omitempty"`
+	ResultSeq        uint64 `json:"result_seq"`
+	CheckoutCheckSeq uint64 `json:"checkout_check_seq,omitempty"`
 }
 
-// Operation is the persisted intent for one agent, verification or
-// side-effecting Git step. PID and group identity are evidence only and
-// never authorize a signal. Gate, review and publication bindings preserve
-// the fields a later publication intent needs.
+// GitProcess records one managed subprocess within a compound Git operation.
+// Its identity is evidence only and never authorizes a signal.
+type GitProcess struct {
+	Command       string `json:"command"`
+	PID           int    `json:"pid"`
+	PGID          int    `json:"pgid"`
+	Cleanup       string `json:"cleanup,omitempty"`
+	CleanupDetail string `json:"cleanup_detail,omitempty"`
+	Exited        bool   `json:"exited,omitempty"`
+	ExitCode      int    `json:"exit_code"`
+	TimedOut      bool   `json:"timed_out,omitempty"`
+	Cancelled     bool   `json:"cancelled,omitempty"`
+	Signal        string `json:"signal,omitempty"`
+}
+
+// Operation is the persisted intent for one agent, verification or Git step.
+// Gate, review and publication bindings preserve the fields needed for publication.
 type Operation struct {
-	Seq                 uint64   `json:"seq"`
-	Kind                string   `json:"kind"`
-	TaskID              string   `json:"task_id,omitempty"`
-	Role                string   `json:"role,omitempty"`
-	Paid                bool     `json:"paid"`
-	ReservedInvocation  bool     `json:"reserved_invocation,omitempty"`
-	ReservedAttempt     bool     `json:"reserved_attempt,omitempty"`
-	ReservedLead        bool     `json:"reserved_lead_correction,omitempty"`
-	ReservedCycle       bool     `json:"reserved_cycle,omitempty"`
-	InFlightAllowanceMs int64    `json:"in_flight_allowance_ms"`
-	PID                 int      `json:"pid,omitempty"`
-	PGID                int      `json:"pgid,omitempty"`
-	SessionID           string   `json:"session_id,omitempty"`
-	TaskParent          string   `json:"task_parent,omitempty"`
-	Candidate           string   `json:"candidate,omitempty"`
-	GateOpSeqs          []uint64 `json:"gate_op_seqs,omitempty"`
-	ReviewOpSeq         *uint64  `json:"review_op_seq,omitempty"`
-	ExpectedOld         string   `json:"expected_old,omitempty"`
-	ExpectedNew         string   `json:"expected_new,omitempty"`
-	State               string   `json:"state"`
-	Cleanup             string   `json:"cleanup,omitempty"`
-	CleanupDetail       string   `json:"cleanup_detail,omitempty"`
+	Seq                 uint64       `json:"seq"`
+	Kind                string       `json:"kind"`
+	TaskID              string       `json:"task_id,omitempty"`
+	Role                string       `json:"role,omitempty"`
+	Paid                bool         `json:"paid"`
+	ReservedInvocation  bool         `json:"reserved_invocation,omitempty"`
+	ReservedAttempt     bool         `json:"reserved_attempt,omitempty"`
+	ReservedLead        bool         `json:"reserved_lead_correction,omitempty"`
+	ReservedCycle       bool         `json:"reserved_cycle,omitempty"`
+	InFlightAllowanceMs int64        `json:"in_flight_allowance_ms"`
+	PID                 int          `json:"pid,omitempty"`
+	PGID                int          `json:"pgid,omitempty"`
+	SessionID           string       `json:"session_id,omitempty"`
+	GitProcesses        []GitProcess `json:"git_processes,omitempty"`
+	TaskParent          string       `json:"task_parent,omitempty"`
+	Candidate           string       `json:"candidate,omitempty"`
+	GateOpSeqs          []uint64     `json:"gate_op_seqs,omitempty"`
+	ReviewOpSeq         *uint64      `json:"review_op_seq,omitempty"`
+	ExpectedOld         string       `json:"expected_old,omitempty"`
+	ExpectedNew         string       `json:"expected_new,omitempty"`
+	Attempt             string       `json:"attempt,omitempty"`
+	State               string       `json:"state"`
+	Cleanup             string       `json:"cleanup,omitempty"`
+	CleanupDetail       string       `json:"cleanup_detail,omitempty"`
 }
 
 // Snapshot is one versioned run record. Revision increases by one per
@@ -347,19 +365,24 @@ type Snapshot struct {
 // Result is one bounded normalized operation outcome stored as an
 // immutable owner-only artifact keyed by operation sequence.
 type Result struct {
-	Version       int    `json:"version"`
-	Seq           uint64 `json:"seq"`
-	RunID         string `json:"run_id"`
-	Kind          string `json:"kind"`
-	TaskID        string `json:"task_id,omitempty"`
-	Passed        bool   `json:"passed"`
-	DurationMs    int64  `json:"duration_ms"`
-	Detail        string `json:"detail,omitempty"`
-	OutputExcerpt string `json:"output_excerpt,omitempty"`
-	Cleanup       string `json:"cleanup"`
-	CleanupDetail string `json:"cleanup_detail,omitempty"`
-	TaskParent    string `json:"task_parent,omitempty"`
-	Candidate     string `json:"candidate,omitempty"`
+	Version       int          `json:"version"`
+	Seq           uint64       `json:"seq"`
+	RunID         string       `json:"run_id"`
+	Kind          string       `json:"kind"`
+	TaskID        string       `json:"task_id,omitempty"`
+	Passed        bool         `json:"passed"`
+	DurationMs    int64        `json:"duration_ms"`
+	Detail        string       `json:"detail,omitempty"`
+	OutputExcerpt string       `json:"output_excerpt,omitempty"`
+	Cleanup       string       `json:"cleanup"`
+	CleanupDetail string       `json:"cleanup_detail,omitempty"`
+	TaskParent    string       `json:"task_parent,omitempty"`
+	Candidate     string       `json:"candidate,omitempty"`
+	Attempt       string       `json:"attempt,omitempty"`
+	PID           int          `json:"pid,omitempty"`
+	PGID          int          `json:"pgid,omitempty"`
+	SessionID     string       `json:"session_id,omitempty"`
+	GitProcesses  []GitProcess `json:"git_processes,omitempty"`
 	// Observed usage and timing evidence per invocation. Nil means the
 	// measurement was missing and is recorded explicitly as unknown.
 	InputTokens  *int64 `json:"input_tokens,omitempty"`
@@ -736,6 +759,9 @@ func validateOperation(op *Operation) error {
 			return err
 		}
 	}
+	if op.Attempt != "" && !slugRe.MatchString(op.Attempt) {
+		return fmt.Errorf("state: operation attempt is not a valid name")
+	}
 	switch op.State {
 	case OpIntended, OpStarted, OpCompleted:
 	default:
@@ -752,6 +778,39 @@ func validateOperation(op *Operation) error {
 	}
 	if err := checkText(op.CleanupDetail, "operation cleanup_detail", maxCleanupDetail); err != nil {
 		return err
+	}
+	if op.State == OpIntended && len(op.GitProcesses) != 0 {
+		return fmt.Errorf("state: intended operation cannot record started Git processes")
+	}
+	return validateGitProcesses(op.Kind, op.GitProcesses, op.State == OpCompleted)
+}
+
+func validateGitProcesses(kind string, processes []GitProcess, completed bool) error {
+	if len(processes) == 0 {
+		return nil
+	}
+	if (kind != OpGit && kind != OpPublish) || len(processes) > maxGitProcesses {
+		return fmt.Errorf("state: invalid Git process list")
+	}
+	for i, child := range processes {
+		if child.PID <= 0 || child.PGID <= 0 || child.Command == "" {
+			return fmt.Errorf("state: Git process requires a command and process identity")
+		}
+		if err := checkText(child.Command, "Git process command", 128); err != nil {
+			return err
+		}
+		if err := checkText(child.Signal, "Git process signal", 128); err != nil {
+			return err
+		}
+		if err := checkText(child.CleanupDetail, "Git process cleanup detail", maxCleanupDetail); err != nil {
+			return err
+		}
+		if child.Cleanup == CleanupConfirmed {
+			continue
+		}
+		if i != len(processes)-1 || (child.Cleanup != CleanupUncertain && (child.Cleanup != "" || completed)) {
+			return fmt.Errorf("state: invalid Git process cleanup")
+		}
 	}
 	return nil
 }
@@ -777,8 +836,23 @@ func validateResult(r Result) error {
 	if r.DurationMs < 0 || r.DurationMs > maxTimeoutMs {
 		return fmt.Errorf("state: result duration_ms is out of range")
 	}
-	if err := checkText(r.Detail, "result detail", maxResultDetail); err != nil {
+	detailLimit := maxResultDetail
+	if r.Kind == OpReview {
+		// A validated verdict is bounded to 16 KiB on input. JSON
+		// re-encoding can expand some characters.
+		detailLimit = 64 << 10
+	}
+	if err := checkText(r.Detail, "result detail", detailLimit); err != nil {
 		return err
+	}
+	if r.PID < 0 || r.PGID < 0 {
+		return fmt.Errorf("state: result PID/PGID must not be negative")
+	}
+	if err := checkText(r.SessionID, "result session_id", maxSessionID); err != nil {
+		return err
+	}
+	if r.Attempt != "" && !slugRe.MatchString(r.Attempt) {
+		return fmt.Errorf("state: result attempt is not a valid name")
 	}
 	if err := checkText(r.OutputExcerpt, "result output_excerpt", maxResultDetail); err != nil {
 		return err
@@ -812,7 +886,10 @@ func validateResult(r Result) error {
 	if err := checkText(r.Model, "result model", 256); err != nil {
 		return err
 	}
-	return nil
+	if len(r.GitProcesses) > 0 && r.Cleanup != r.GitProcesses[len(r.GitProcesses)-1].Cleanup {
+		return fmt.Errorf("state: result cleanup differs from its final Git process")
+	}
+	return validateGitProcesses(r.Kind, r.GitProcesses, true)
 }
 
 var snapshotFields = map[string]bool{
@@ -831,6 +908,8 @@ var resultFields = map[string]bool{
 	"cleanup": true, "cleanup_detail": true, "task_parent": true, "candidate": true,
 	"input_tokens": true, "output_tokens": true, "cached_tokens": true,
 	"phase": true, "model": true,
+	"pid": true, "pgid": true, "session_id": true, "attempt": true,
+	"git_processes": true,
 }
 
 func checkTopFields(data []byte, allowed map[string]bool, what string) error {
@@ -1054,6 +1133,9 @@ func validateSnapshot(s Snapshot) error {
 		}
 		if v.ResultSeq == 0 || !refSet[v.ResultSeq] {
 			return fmt.Errorf("state: review_history[%d] result is not referenced", i)
+		}
+		if v.CheckoutCheckSeq != 0 && (v.CheckoutCheckSeq <= v.ResultSeq || !refSet[v.CheckoutCheckSeq]) {
+			return fmt.Errorf("state: review_history[%d] has an invalid checkout result reference", i)
 		}
 	}
 	if s.CurrentOperation != nil {

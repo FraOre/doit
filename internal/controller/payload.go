@@ -18,21 +18,21 @@ const (
 // Handoff is the self-contained correction payload every changes_requested
 // verdict must carry.
 type Handoff struct {
-	Defects                 string
-	AffectedFiles           string
-	RecommendedFixes        string
-	PreservationConstraints string
-	AcceptanceCriteria      string
-	RegressionTests         string
+	Defects                 string `json:"defects"`
+	AffectedFiles           string `json:"affected_files"`
+	RecommendedFixes        string `json:"recommended_fixes"`
+	PreservationConstraints string `json:"preservation_constraints"`
+	AcceptanceCriteria      string `json:"acceptance_criteria"`
+	RegressionTests         string `json:"regression_tests"`
 }
 
 // Finding is one normalized review finding.
 type Finding struct {
-	ID        string
-	Severity  string
-	Criterion int
-	Evidence  string
-	Action    string
+	ID        string `json:"id"`
+	Severity  string `json:"severity"`
+	Criterion int    `json:"criterion"`
+	Evidence  string `json:"evidence"`
+	Action    string `json:"action"`
 }
 
 func failPayload(path, reason string) error {

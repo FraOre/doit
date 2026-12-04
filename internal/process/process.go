@@ -103,6 +103,9 @@ type Spec struct {
 	Timeout time.Duration
 	// MaxOutput bounds each captured stream in bytes; <=0 selects the default.
 	MaxOutput int64
+	// OnStart observes the owned group leader before waiting for the child.
+	// Like the stream callbacks, it must return promptly.
+	OnStart func(pid int)
 	// OnStdout receives stdout chunks as they arrive; may be nil.
 	// It must return quickly and never block.
 	OnStdout func([]byte)
@@ -156,6 +159,13 @@ type Runner struct {
 // New returns an idle runner.
 func New() *Runner {
 	return &Runner{}
+}
+
+// Fenced reports whether a previous invocation left cleanup unconfirmed.
+func (r *Runner) Fenced() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.fenced
 }
 
 // Run starts one child, waits for it under the context and Spec timeout,
@@ -357,6 +367,9 @@ func (r *Runner) invoke(ctx context.Context, spec Spec, maxOut int64) (Result, e
 	defer in.tick.Stop()
 	res.Started = true
 	res.Pid = in.pgid
+	if spec.OnStart != nil {
+		spec.OnStart(res.Pid)
+	}
 	outCap := &streamCapture{limit: maxOut}
 	errCap := &streamCapture{limit: maxOut}
 	var wg sync.WaitGroup
@@ -400,7 +413,9 @@ func (r *Runner) invoke(ctx context.Context, spec Spec, maxOut int64) (Result, e
 	stopWatcher := func() {
 		stopOnce.Do(func() {
 			close(stopWatch)
-			watcher.close()
+			if watcher != nil {
+				watcher.close()
+			}
 		})
 	}
 	defer stopWatcher()

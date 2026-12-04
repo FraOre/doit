@@ -30,6 +30,7 @@ type runGateArgs struct {
 
 type runGateOut struct {
 	passed        bool
+	blocked       bool
 	failureDetail string
 	uncertain     bool
 	records       []InvocationRecord
@@ -37,369 +38,169 @@ type runGateOut struct {
 }
 
 func runGateSuite(ctx context.Context, a *runGateArgs) (*runGateOut, error) {
-	w, store, runner := a.w, a.store, a.runner
-	out := &runGateOut{passed: true}
-	// Mark task verifying.
-	nxt := w.Snapshot()
-	nxt.Revision++
-	for i := range nxt.Tasks {
-		if nxt.Tasks[i].ID == a.taskID {
-			nxt.Tasks[i].State = state.TaskVerifying
+	w := a.w
+	snap := w.Snapshot()
+	snap.Revision++
+	for i := range snap.Tasks {
+		if snap.Tasks[i].ID == a.taskID {
+			snap.Tasks[i].Candidate = a.candidate
+			snap.Tasks[i].State = state.TaskVerifying
 		}
 	}
-	if a.clocks != nil {
-		a.clocks.applyActive(&nxt, a.taskID)
-	}
-	if err := w.Save(nxt); err != nil {
+	a.clocks.applyActive(&snap, a.taskID)
+	if err := w.Save(snap); err != nil {
 		return nil, err
 	}
-	// Fresh detached verification checkout for this implementation attempt.
-	// Attempt-scoped paths guarantee each sealed attempt runs the full
-	// suite even when different attempts produce the identical commit.
-	// The checkout setup runs under its own durable Git intent persisted
-	// before side effects.
-	attempt := a.attempt
-	if attempt == "" {
-		attempt = "v" + shortCommit(a.candidate)
-	}
-	setupSeq, serr := runGitIntent(w, a.taskID, a.taskParent, a.candidate, a.clocks)
-	if serr != nil {
-		return nil, serr
-	}
-	verifyPath, err := store.EnsureVerify(ctx, a.taskID, a.candidate, attempt, a.parentEnv)
+	lim := approvalLimits(snap)
+	seq, err := runGitIntent(w, a.taskID, a.taskParent, a.candidate, a.attempt, a.clocks)
 	if err != nil {
-		_ = completeGitIntent(w, setupSeq, a.taskID, a.taskParent, a.candidate, "verification setup failed: "+shortMsg(err), 0, false, state.CleanupConfirmed, "process group empty", a.clocks)
-		// EnsureVerify failure (for example path already exists) is a
-		// verification failure with diagnostics.
-		return &runGateOut{passed: false, failureDetail: "verification setup failed: " + shortMsg(err)}, nil
+		return nil, err
 	}
-	if err := store.CheckCheckout(ctx, verifyPath, a.candidate, a.parentEnv); err != nil {
-		_ = completeGitIntent(w, setupSeq, a.taskID, a.taskParent, a.candidate, "verification checkout drift: "+shortMsg(err), 0, false, state.CleanupConfirmed, "process group empty", a.clocks)
-		return &runGateOut{passed: false, failureDetail: "verification checkout drift: " + shortMsg(err)}, nil
+	start := time.Now()
+	workCtx, cancelWork, git := a.clocks.gitContext(ctx, w, lim)
+	verifyPath, err := a.store.EnsureVerify(workCtx, a.taskID, a.candidate, a.attempt, a.parentEnv)
+	cancelWork()
+	if git.err != nil {
+		return nil, git.err
 	}
-	if serr := completeGitIntent(w, setupSeq, a.taskID, a.taskParent, a.candidate, "verification checkout ready", 0, true, state.CleanupConfirmed, "process group empty", a.clocks); serr != nil {
-		return nil, serr
+	detail := "verification checkout ready"
+	if err != nil {
+		detail = "verification setup failed: " + shortMsg(err)
 	}
-	// Resolve gate executables in plan order from the approval fingerprint.
-	snap := w.Snapshot()
-	gatePaths := snap.Approval.GatePaths
-	gateHashes := snap.Approval.GateSHA256
-	if len(gatePaths) < len(a.task.Verification) {
+	if saveErr := completeGitIntent(w, seq, a.taskID, a.taskParent, a.candidate, detail, time.Since(start).Milliseconds(), err == nil, a.clocks); saveErr != nil {
+		return nil, saveErr
+	}
+	if err != nil {
+		return &runGateOut{failureDetail: detail, uncertain: a.store.ExecutionUncertain()}, nil
+	}
+
+	approval := snap.Approval
+	if len(approval.GatePaths) != len(a.task.Verification) || len(approval.GateSHA256) != len(a.task.Verification) {
 		return nil, fmt.Errorf("controller: gate fingerprint mismatch")
 	}
-	// Gate paths are in task and command order across all tasks; for a
-	// single-task plan the order matches the task verification order.
-	// Compute the offset for this task (zero in the single-task slice).
-	for gi, gate := range a.task.Verification {
-		snap = w.Snapshot()
-		lim := approvalLimits(snap)
-		var remainingTask, remainingRun time.Duration
-		if a.clocks != nil {
-			remainingTask = a.clocks.remainingTask(lim)
-			remainingRun = a.clocks.remainingRun(lim)
-		} else {
-			var tms int64
-			for _, t := range snap.Tasks {
-				if t.ID == a.taskID {
-					tms = t.ActiveMs
-				}
-			}
-			remainingTask = lim.TaskTimeout - time.Duration(tms)*time.Millisecond
-			remainingRun = lim.RunTimeout - time.Duration(snap.RunActiveMs)*time.Millisecond
-		}
-		if remainingTask <= 0 || remainingRun <= 0 {
-			out.passed = false
-			out.failureDetail = "limit_reached: active budget exhausted during verification"
+	childEnv, err := process.BuildEnv(a.parentEnv, approval.Config.Verification.InheritEnv, approval.Config.Verification.Env)
+	if err != nil {
+		return nil, err
+	}
+	out := &runGateOut{}
+	for i, gate := range a.task.Verification {
+		command := fmt.Sprintf("gate %s command %q cwd %q", gate.Name, gate.Argv, gate.Cwd)
+		dir, err := gateDirectory(verifyPath, gate.Cwd)
+		if err != nil {
+			out.failureDetail = command + ": " + shortMsg(err)
 			return out, nil
 		}
-		deadline := clampGate(lim, gate, remainingTask, remainingRun)
-		if deadline <= 0 {
-			out.passed = false
-			out.failureDetail = "limit_reached: no budget for gate " + gate.Name
+		exe := approval.GatePaths[i]
+		if err := verifyExeIdentity(exe, approval.GateSHA256[i]); err != nil {
+			out.failureDetail, out.blocked = command+": "+shortMsg(err), true
 			return out, nil
 		}
-		// Recheck approved executable identity before use: a replaced
-		// gate binary must never pass as the approved one. Drift is checked
-		// before persisting the gate intent so no reservation is consumed;
-		// the failure is reported as verification setup drift and the
-		// correction policy applies (persistent drift eventually blocks).
-		exe := gatePaths[gi]
-		if gi < len(gateHashes) && gateHashes[gi] != "" {
-			if err := verifyExeIdentity(exe, gateHashes[gi]); err != nil {
-				detail := "verification failed: gate " + gate.Name + " executable drift: " + shortMsg(err)
-				out.passed = false
-				out.failureDetail = detail
-				return out, nil
-			}
-		}
-		allowMs := deadline.Milliseconds()
-		seq := snap.OpSeqHighWater + 1
-		op := &state.Operation{Seq: seq, Kind: state.OpVerify, TaskID: a.taskID, State: state.OpIntended, InFlightAllowanceMs: allowMs, TaskParent: a.taskParent, Candidate: a.candidate}
 		if err := w.CheckLaunchAllowed(); err != nil {
 			return nil, err
 		}
-		nxt2 := w.Snapshot()
-		nxt2.Revision++
-		nxt2.CurrentOperation = op
-		for i := range nxt2.Tasks {
-			if nxt2.Tasks[i].ID == a.taskID {
-				nxt2.Tasks[i].State = state.TaskVerifying
-			}
+		deadline := clampGate(lim, gate, a.clocks.remainingTask(lim), a.clocks.remainingRun(lim))
+		if deadline <= 0 {
+			out.failureDetail = "limit_reached: active budget exhausted during verification"
+			return out, nil
 		}
-		if a.clocks != nil {
-			a.clocks.applyActive(&nxt2, a.taskID)
+		nxt := w.Snapshot()
+		seq := nxt.OpSeqHighWater + 1
+		nxt.Revision++
+		nxt.CurrentOperation = &state.Operation{
+			Seq: seq, Kind: state.OpVerify, TaskID: a.taskID, State: state.OpIntended,
+			InFlightAllowanceMs: allowanceMs(deadline), TaskParent: a.taskParent, Candidate: a.candidate,
+			Attempt: a.attempt,
 		}
-		if err := w.Save(nxt2); err != nil {
-			return nil, err
-		}
-		// Resolve working directory inside the verification checkout.
-		dir := verifyPath
-		if gate.Cwd != "." && gate.Cwd != "" {
-			// Reject escapes; keep inside the checkout.
-			clean := filepath.Clean(gate.Cwd)
-			if clean == ".." || strings.HasPrefix(clean, "../") || filepath.IsAbs(clean) {
-				if err := finishGate(w, seq, a, gate, allowMs, false, "verification failed: gate cwd escapes checkout", "", deadline, out, false, process.Result{}, a.clocks); err != nil {
-					return nil, err
-				}
-				out.passed = false
-				out.failureDetail = "verification failed: gate " + gate.Name + " cwd escapes checkout"
-				return out, nil
-			}
-			dir = filepath.Join(verifyPath, clean)
-		}
-		args := []string{}
-		if len(gate.Argv) > 1 {
-			args = gate.Argv[1:]
-		}
-		childEnv, err := process.BuildEnv(a.parentEnv, snap.Approval.Config.Verification.InheritEnv, snap.Approval.Config.Verification.Env)
-		if err != nil {
+		a.clocks.applyActive(&nxt, a.taskID)
+		launchCtx, cancelLaunch := a.clocks.budgetContext(ctx, lim)
+		if err := w.Save(nxt); err != nil {
+			cancelLaunch()
 			return nil, err
 		}
 		start := time.Now()
-		spec := process.Spec{Path: exe, Args: args, Dir: dir, Env: childEnv, Timeout: deadline, MaxOutput: 1 << 20}
-		pres, runErr := runner.Run(ctx, spec)
-		duration := time.Since(start)
-		durationMs := duration.Milliseconds()
-		if durationMs < 0 {
-			durationMs = 0
+		pres, runErr, startErr := runManaged(launchCtx, w, a.runner, process.Spec{
+			Path: exe, Args: gate.Argv[1:], Dir: dir, Env: childEnv, Timeout: deadline, MaxOutput: 1 << 20,
+		})
+		cancelLaunch()
+		if startErr != nil {
+			return nil, startErr
 		}
-		cmdDesc := "gate " + gate.Name + " command " + exe
-		if len(args) > 0 {
-			cmdDesc += " " + strings.Join(args, " ")
+		duration := time.Since(start).Milliseconds()
+		failure, uncertain := processFailure(pres, runErr)
+		passed := failure == ""
+		result := state.Result{
+			Version: state.SnapshotVersion, Seq: seq, RunID: w.RunID(), Kind: state.OpVerify, TaskID: a.taskID,
+			TaskParent: a.taskParent, Candidate: a.candidate, Phase: "verify:" + gate.Name, DurationMs: duration,
+			PID: pres.Pid, PGID: pres.Pid, Passed: passed, Cleanup: state.CleanupConfirmed, CleanupDetail: pres.CleanupDetail,
+			Detail: "gate " + gate.Name + " passed", OutputExcerpt: boundedExcerpt(append(pres.Stdout, pres.Stderr...)),
 		}
-		cmdDesc += " cwd " + dir
-		// Classify real launch, exit, cancellation, timeout and cleanup
-		// evidence before acting. Cleanup is checked first: an uncertain
-		// group fences even when the deadline also fired.
-		if runErr != nil {
-			detail := "verification failed: " + cmdDesc + " launch failed: " + shortMsg(runErr)
-			if len(detail) > 512 {
-				detail = detail[:512]
+		if !passed {
+			out.failureDetail = "verification failed: " + command + ": " + failure
+			if result.OutputExcerpt != "" {
+				out.failureDetail += "\n" + result.OutputExcerpt
 			}
-			if err := finishGateWithDuration(w, seq, a, gate, durationMs, false, detail, "", deadline, out, false, pres, a.clocks); err != nil {
-				return nil, err
-			}
-			out.passed = false
-			out.failureDetail = detail
-			// Clear the completed gate operation so the next correction
-			// can proceed (fence lifted for confirmed cleanup).
-			if err := clearCompletedOp(w); err != nil {
-				return nil, err
-			}
-			return out, nil
+			result.Detail = boundedText(out.failureDetail, 8<<10)
 		}
-		if !pres.Started {
-			detail := "verification failed: " + cmdDesc + " not started: " + pres.LaunchError
-			if len(detail) > 512 {
-				detail = detail[:512]
-			}
-			if err := finishGateWithDuration(w, seq, a, gate, durationMs, false, detail, "", deadline, out, false, pres, a.clocks); err != nil {
-				return nil, err
-			}
-			out.passed = false
-			out.failureDetail = detail
-			if err := clearCompletedOp(w); err != nil {
-				return nil, err
-			}
-			return out, nil
-		}
-		if pres.Cleanup != process.CleanupConfirmed {
-			detail := "verification failed: " + cmdDesc + " cleanup " + pres.CleanupDetail
-			excerpt := boundedExcerpt(append(pres.Stdout, pres.Stderr...))
-			if len(detail) > 512 {
-				detail = detail[:512]
-			}
-			if err := finishGateWithDuration(w, seq, a, gate, durationMs, false, detail, excerpt, deadline, out, true, pres, a.clocks); err != nil {
-				return nil, err
-			}
-			out.passed = false
+		if uncertain {
 			out.uncertain = true
-			out.failureDetail = detail
-			return out, nil
+			result.Cleanup, result.CleanupDetail = state.CleanupUncertain, failure
 		}
-		if pres.TimedOut || pres.Cancelled {
-			detail := "verification failed: " + cmdDesc + " timed out"
-			excerpt := boundedExcerpt(append(pres.Stdout, pres.Stderr...))
-			if len(excerpt) > 0 {
-				detail += ": " + excerpt
-			}
-			if len(detail) > 512 {
-				detail = detail[:512]
-			}
-			if err := finishGateWithDuration(w, seq, a, gate, durationMs, false, detail, excerpt, deadline, out, false, pres, a.clocks); err != nil {
-				return nil, err
-			}
-			out.passed = false
-			out.failureDetail = detail
-			if err := clearCompletedOp(w); err != nil {
-				return nil, err
-			}
-			return out, nil
-		}
-		// Truncation fails closed.
-		if pres.StdoutTruncated || pres.StderrTruncated {
-			detail := "verification failed: " + cmdDesc + " output truncated"
-			if err := finishGateWithDuration(w, seq, a, gate, durationMs, false, detail, "", deadline, out, false, pres, a.clocks); err != nil {
-				return nil, err
-			}
-			out.passed = false
-			out.failureDetail = detail
-			if err := clearCompletedOp(w); err != nil {
-				return nil, err
-			}
-			return out, nil
-		}
-		if pres.ExitCode != 0 || pres.Signaled {
-			detail := "verification failed: " + cmdDesc + " exit " + fmt.Sprint(pres.ExitCode)
-			if pres.Signaled {
-				detail += " signal " + pres.Signal
-			}
-			excerpt := boundedExcerpt(append(pres.Stdout, pres.Stderr...))
-			if len(excerpt) > 0 {
-				detail += ": " + excerpt
-			}
-			if len(detail) > 512 {
-				detail = detail[:512]
-			}
-			if err := finishGateWithDuration(w, seq, a, gate, durationMs, false, detail, excerpt, deadline, out, false, pres, a.clocks); err != nil {
-				return nil, err
-			}
-			out.passed = false
-			out.failureDetail = detail
-			if err := clearCompletedOp(w); err != nil {
-				return nil, err
-			}
-			return out, nil
-		}
-		// Success: record gate evidence.
-		excerpt := boundedExcerpt(append(pres.Stdout, pres.Stderr...))
-		if err := finishGateWithDuration(w, seq, a, gate, durationMs, true, "gate "+gate.Name+" passed", excerpt, deadline, out, false, pres, a.clocks); err != nil {
+		nxt = w.Snapshot()
+		nxt.GateHistory = append(nxt.GateHistory, state.GateEvidence{
+			OpSeq: seq, TaskID: a.taskID, GateName: gate.Name, Passed: passed, ResultSeq: seq,
+		})
+		if err := finishProcess(w, nxt, result, a.clocks); err != nil {
 			return nil, err
+		}
+		out.records = append(out.records, InvocationRecord{Seq: seq, Phase: result.Phase, Deadline: deadline, DurationMs: duration, Passed: passed})
+		if !passed {
+			return out, nil
 		}
 		out.gateSeqs = append(out.gateSeqs, seq)
-		if err := clearCompletedOp(w); err != nil {
-			return nil, err
-		}
-		// Active time accounting happens in finishGate.
 	}
-	// After the suite, the checkout must still be clean and at the candidate.
-	if err := store.CheckCheckout(ctx, verifyPath, a.candidate, a.parentEnv); err != nil {
-		out.passed = false
-		out.failureDetail = "verification failed: scratch tree drifted"
-		return out, nil
+
+	seq, err = runGitIntent(w, a.taskID, a.taskParent, a.candidate, a.attempt, a.clocks)
+	if err != nil {
+		return nil, err
 	}
+	start = time.Now()
+	workCtx, cancelWork, git = a.clocks.gitContext(ctx, w, lim)
+	err = a.store.CheckCheckout(workCtx, verifyPath, a.candidate, a.parentEnv)
+	cancelWork()
+	if git.err != nil {
+		return nil, git.err
+	}
+	detail = "verification checkout unchanged"
+	if err != nil {
+		detail = "verification failed: scratch tree drifted: " + shortMsg(err)
+		out.failureDetail = detail
+		out.uncertain = a.store.ExecutionUncertain()
+	}
+	if saveErr := completeGitIntent(w, seq, a.taskID, a.taskParent, a.candidate, detail, time.Since(start).Milliseconds(), err == nil, a.clocks); saveErr != nil {
+		return nil, saveErr
+	}
+	out.passed = err == nil
 	return out, nil
 }
 
-func finishGateWithDuration(w *state.Writer, seq uint64, a *runGateArgs, gate validate.Gate, durationMs int64, passed bool, detail, excerpt string, deadline time.Duration, out *runGateOut, uncertain bool, pres process.Result, clocks *activeClocks) error {
-	cleanup := state.CleanupConfirmed
-	cleanupDetail := "process group empty"
-	if uncertain {
-		cleanup = state.CleanupUncertain
-		cleanupDetail = "process group has survivors"
-		if pres.CleanupDetail != "" {
-			cleanupDetail = pres.CleanupDetail
-		}
-	} else if pres.Started && pres.CleanupDetail != "" && pres.Cleanup == process.CleanupConfirmed {
-		cleanupDetail = pres.CleanupDetail
+func gateDirectory(checkout, cwd string) (string, error) {
+	root, err := filepath.EvalSymlinks(checkout)
+	if err != nil {
+		return "", err
 	}
-	res := state.Result{Version: state.SnapshotVersion, Seq: seq, RunID: w.RunID(), Kind: state.OpVerify, TaskID: a.taskID, Passed: passed, DurationMs: durationMs, Detail: detail, OutputExcerpt: excerpt, Cleanup: cleanup, CleanupDetail: cleanupDetail, TaskParent: a.taskParent, Candidate: a.candidate, Phase: "verify:" + gate.Name}
-	// StoreResult requires the current operation to match.
-	if err := w.StoreResult(res); err != nil {
-		return err
+	dir, err := filepath.EvalSymlinks(filepath.Join(root, cwd))
+	if err != nil {
+		return "", err
 	}
-	nxt := w.Snapshot()
-	nxt.Revision++
-	nxt.CurrentOperation.State = state.OpCompleted
-	nxt.CurrentOperation.Cleanup = cleanup
-	nxt.CurrentOperation.CleanupDetail = cleanupDetail
-	if pres.Started {
-		nxt.CurrentOperation.PID = pres.Pid
-		nxt.CurrentOperation.PGID = pres.Pid
+	rel, err := filepath.Rel(root, dir)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("gate cwd escapes checkout")
 	}
-	nxt.ResultRefs = append(append([]uint64{}, nxt.ResultRefs...), seq)
-	nxt.GateHistory = append(append([]state.GateEvidence{}, nxt.GateHistory...), state.GateEvidence{OpSeq: seq, TaskID: a.taskID, GateName: gate.Name, Passed: passed, ResultSeq: seq})
-	if clocks != nil {
-		clocks.applyActive(&nxt, a.taskID)
-	} else {
-		nxt.RunActiveMs += durationMs
-		for i := range nxt.Tasks {
-			if nxt.Tasks[i].ID == a.taskID {
-				nxt.Tasks[i].ActiveMs += durationMs
-				if uncertain {
-					nxt.Tasks[i].ActiveIncomplete = true
-				}
-			}
-		}
-	}
-	if uncertain {
-		nxt.RunActiveIncomplete = true
-		for i := range nxt.Tasks {
-			if nxt.Tasks[i].ID == a.taskID {
-				nxt.Tasks[i].ActiveIncomplete = true
-			}
-		}
-		if allowMsFor(w, seq) > durationMs {
-			nxt.UncertainBudgetMs += allowMsFor(w, seq) - durationMs
-		}
-	}
-	if err := w.Save(nxt); err != nil {
-		return err
-	}
-	rec := InvocationRecord{Seq: seq, Role: "", Phase: "verify:" + gate.Name, Deadline: deadline, DurationMs: durationMs, Passed: passed}
-	out.records = append(out.records, rec)
-	return nil
-}
-
-func allowMsFor(w *state.Writer, seq uint64) int64 {
-	if op := w.Snapshot().CurrentOperation; op != nil && op.Seq == seq {
-		return op.InFlightAllowanceMs
-	}
-	return 0
-}
-
-func finishGate(w *state.Writer, seq uint64, a *runGateArgs, gate validate.Gate, allowMs int64, passed bool, detail, excerpt string, deadline time.Duration, out *runGateOut, uncertain bool, pres process.Result, clocks *activeClocks) error {
-	return finishGateWithDuration(w, seq, a, gate, 0, passed, detail, excerpt, deadline, out, uncertain, pres, clocks)
-}
-
-func addGateRecord() {}
-
-func shortCommit(s string) string {
-	if len(s) > 12 {
-		return s[:12]
-	}
-	if s == "" {
-		return "none"
-	}
-	return s
+	return dir, nil
 }
 
 func shortMsg(err error) string {
-	s := err.Error()
-	if len(s) > 300 {
-		s = s[:300]
-	}
-	return s
+	return boundedText(err.Error(), 300)
 }
 
 func clearCompletedOp(w *state.Writer) error {

@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -9,8 +10,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/FraOre/doit/internal/process"
 	"github.com/FraOre/doit/internal/state"
 	"github.com/FraOre/doit/internal/validate"
+	"github.com/FraOre/doit/internal/workspace"
 )
 
 // activeClocks tracks monotonic run and task execution budgets from their
@@ -26,23 +29,25 @@ type activeClocks struct {
 	taskBaseMs int64
 	runStart   time.Time
 	taskStart  time.Time
+	now        func() time.Time
 }
 
 func newActiveClocks(runBaseMs, taskBaseMs int64) *activeClocks {
-	now := time.Now()
 	return &activeClocks{
 		runBaseMs:  runBaseMs,
 		taskBaseMs: taskBaseMs,
-		runStart:   now,
-		taskStart:  now,
+		runStart:   time.Now(),
+		now:        time.Now,
 	}
 }
+
+func (c *activeClocks) startTask() { c.taskStart = c.now() }
 
 func (c *activeClocks) liveRun() time.Duration {
 	if c == nil {
 		return 0
 	}
-	d := time.Duration(c.runBaseMs)*time.Millisecond + time.Since(c.runStart)
+	d := time.Duration(c.runBaseMs)*time.Millisecond + c.now().Sub(c.runStart)
 	if d < 0 {
 		return 0
 	}
@@ -53,7 +58,10 @@ func (c *activeClocks) liveTask() time.Duration {
 	if c == nil {
 		return 0
 	}
-	d := time.Duration(c.taskBaseMs)*time.Millisecond + time.Since(c.taskStart)
+	d := time.Duration(c.taskBaseMs) * time.Millisecond
+	if !c.taskStart.IsZero() {
+		d += c.now().Sub(c.taskStart)
+	}
 	if d < 0 {
 		return 0
 	}
@@ -82,6 +90,18 @@ func (c *activeClocks) remainingRun(lim validate.Limits) time.Duration {
 
 func (c *activeClocks) remainingTask(lim validate.Limits) time.Duration {
 	return lim.TaskTimeout - c.liveTask()
+}
+
+func (c *activeClocks) budgetContext(ctx context.Context, lim validate.Limits) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, c.remaining(lim))
+}
+
+func (c *activeClocks) remaining(lim validate.Limits) time.Duration {
+	remaining := c.remainingRun(lim)
+	if !c.taskStart.IsZero() {
+		remaining = min(remaining, c.remainingTask(lim))
+	}
+	return remaining
 }
 
 // applyActive persists the live measured totals at a durable boundary. It
@@ -140,7 +160,7 @@ func recordImplSession(sessions map[string]string, sessionID string) {
 	}
 	// Keep the latest role keys intact; add a history entry keyed by the
 	// session itself so earlier identities are never forgotten.
-	key := implHistoryPrefix + sessionID
+	key := historyKey(implHistoryPrefix, sessionID)
 	if _, ok := sessions[key]; !ok {
 		sessions[key] = sessionID
 	}
@@ -150,24 +170,15 @@ func recordReviewSession(sessions map[string]string, sessionID string) {
 	if sessions == nil || strings.TrimSpace(sessionID) == "" {
 		return
 	}
-	key := reviewHistoryPrefix + sessionID
+	key := historyKey(reviewHistoryPrefix, sessionID)
 	if _, ok := sessions[key]; !ok {
 		sessions[key] = sessionID
 	}
 }
 
-func isImplSession(sessions map[string]string, sessionID string) bool {
-	if strings.TrimSpace(sessionID) == "" {
-		return false
-	}
-	for k, v := range sessions {
-		if strings.HasPrefix(k, implHistoryPrefix) && v == sessionID {
-			return true
-		}
-	}
-	// Also consider the current role keys for backward compatibility with
-	// snapshots written before history entries existed.
-	return false
+func historyKey(prefix, sessionID string) string {
+	h := sha256.Sum256([]byte(sessionID))
+	return prefix + hex.EncodeToString(h[:])
 }
 
 func collectImplSessions(sessions map[string]string) map[string]bool {
@@ -195,12 +206,24 @@ func collectReviewSessions(sessions map[string]string) map[string]bool {
 // intent authorizes the operation's process group and preserves evidence
 // for recovery. It returns the operation sequence to be completed after the
 // Git work.
-func runGitIntent(w *state.Writer, taskID, taskParent, candidate string, clocks *activeClocks) (uint64, error) {
+func runGitIntent(w *state.Writer, taskID, taskParent, candidate, attempt string, clocks *activeClocks) (uint64, error) {
+	snap := w.Snapshot()
+	if err := verifyExeIdentity(snap.Approval.GitPath, snap.Approval.GitSHA256); err != nil {
+		return 0, err
+	}
+	return saveGitIntent(w, taskID, taskParent, candidate, attempt, clocks)
+}
+
+func saveGitIntent(w *state.Writer, taskID, taskParent, candidate, attempt string, clocks *activeClocks) (uint64, error) {
 	snap := w.Snapshot()
 	seq := snap.OpSeqHighWater + 1
 	op := &state.Operation{
 		Seq: seq, Kind: state.OpGit, TaskID: taskID, State: state.OpIntended,
-		TaskParent: taskParent, Candidate: candidate,
+		TaskParent: taskParent, Candidate: candidate, Attempt: attempt,
+	}
+	if clocks != nil {
+		lim := approvalLimits(snap)
+		op.InFlightAllowanceMs = allowanceMs(clocks.remaining(lim))
 	}
 	if err := w.CheckLaunchAllowed(); err != nil {
 		return 0, err
@@ -220,7 +243,8 @@ func runGitIntent(w *state.Writer, taskID, taskParent, candidate string, clocks 
 // completeGitIntent records the Git outcome and clears the intent when
 // cleanup is confirmed. Uncertain cleanup keeps the root-wide fence intact
 // for reconciliation. Durability failures are propagated.
-func completeGitIntent(w *state.Writer, seq uint64, taskID, taskParent, candidate, detail string, durationMs int64, passed bool, cleanup, cleanupDetail string, clocks *activeClocks) error {
+func completeGitIntent(w *state.Writer, seq uint64, taskID, taskParent, candidate, detail string, durationMs int64, passed bool, clocks *activeClocks) error {
+	cleanup, cleanupDetail := gitCleanup(w)
 	res := state.Result{
 		Version: state.SnapshotVersion, Seq: seq, RunID: w.RunID(),
 		Kind: state.OpGit, TaskID: taskID, Passed: passed,
@@ -228,30 +252,172 @@ func completeGitIntent(w *state.Writer, seq uint64, taskID, taskParent, candidat
 		Cleanup: cleanup, CleanupDetail: cleanupDetail,
 		TaskParent: taskParent, Candidate: candidate, Phase: "git",
 	}
-	if err := w.StoreResult(res); err != nil {
-		return err
-	}
-	nxt := w.Snapshot()
-	nxt.Revision++
-	nxt.CurrentOperation.State = state.OpCompleted
-	nxt.CurrentOperation.Cleanup = cleanup
-	nxt.CurrentOperation.CleanupDetail = cleanupDetail
-	nxt.ResultRefs = append(append([]uint64{}, nxt.ResultRefs...), seq)
-	if clocks != nil {
-		clocks.applyActive(&nxt, taskID)
-	} else {
-		nxt.RunActiveMs += durationMs
-		for i := range nxt.Tasks {
-			if nxt.Tasks[i].ID == taskID {
-				nxt.Tasks[i].ActiveMs += durationMs
+	return finishProcess(w, w.Snapshot(), res, clocks)
+}
+
+// gitExecution keeps storage failures distinct from Git errors even when a
+// workspace diagnostic formats an underlying command error as text.
+type gitExecution struct {
+	err error
+}
+
+func (c *activeClocks) gitContext(ctx context.Context, w *state.Writer, lim validate.Limits) (context.Context, context.CancelFunc, *gitExecution) {
+	ctx, cancel := c.budgetContext(ctx, lim)
+	execution := &gitExecution{}
+	ctx = workspace.WithGitProcessRunner(ctx, func(ctx context.Context, runner *process.Runner, command string, spec process.Spec) (process.Result, error) {
+		if execution.err != nil {
+			return process.Result{}, execution.err
+		}
+		result, runErr, saveErr := runObserved(ctx, runner, spec, func(pid int) error {
+			snap := w.Snapshot()
+			op := snap.CurrentOperation
+			op.State = state.OpStarted
+			op.GitProcesses = append(op.GitProcesses, state.GitProcess{
+				Command: command, PID: pid, PGID: pid,
+			})
+			snap.Revision++
+			c.applyActive(&snap, op.TaskID)
+			return w.Save(snap)
+		})
+		if saveErr != nil {
+			execution.err = saveErr
+			return result, saveErr
+		}
+		if result.Started {
+			snap := w.Snapshot()
+			op := snap.CurrentOperation
+			child := &op.GitProcesses[len(op.GitProcesses)-1]
+			child.Cleanup = result.Cleanup.String()
+			child.CleanupDetail = boundedText(result.CleanupDetail, 4096)
+			child.Exited, child.ExitCode = result.Exited, result.ExitCode
+			child.TimedOut, child.Cancelled, child.Signal = result.TimedOut, result.Cancelled, result.Signal
+			snap.Revision++
+			c.applyActive(&snap, op.TaskID)
+			if err := w.Save(snap); err != nil {
+				execution.err = err
+				return result, err
 			}
 		}
+		return result, runErr
+	})
+	return ctx, cancel, execution
+}
+
+func gitCommandStarted(w *state.Writer, command string) bool {
+	for _, child := range w.Snapshot().CurrentOperation.GitProcesses {
+		if child.Command == command {
+			return true
+		}
 	}
-	if err := w.Save(nxt); err != nil {
+	return false
+}
+
+func gitCleanup(w *state.Writer) (string, string) {
+	children := w.Snapshot().CurrentOperation.GitProcesses
+	if len(children) > 0 {
+		last := children[len(children)-1]
+		return last.Cleanup, last.CleanupDetail
+	}
+	return state.CleanupConfirmed, "no Git subprocess started"
+}
+
+func allowanceMs(d time.Duration) int64 {
+	if d <= 0 {
+		return 0
+	}
+	return (d + time.Millisecond - 1).Milliseconds()
+}
+
+func markUncertain(snap *state.Snapshot, taskID string, durationMs int64) {
+	snap.RunActiveIncomplete = true
+	snap.UncertainBudgetMs += max(0, snap.CurrentOperation.InFlightAllowanceMs-durationMs)
+	for i := range snap.Tasks {
+		if snap.Tasks[i].ID == taskID {
+			snap.Tasks[i].ActiveIncomplete = true
+		}
+	}
+}
+
+// runManaged makes process identity durable while the intent is current.
+// If the write fails, cancel through the runner's owned group and return
+// the durability error after cleanup. The unresolved intent remains fenced.
+func runManaged(ctx context.Context, w *state.Writer, runner *process.Runner, spec process.Spec) (process.Result, error, error) {
+	return runObserved(ctx, runner, spec, func(pid int) error {
+		snap := w.Snapshot()
+		snap.Revision++
+		snap.CurrentOperation.State = state.OpStarted
+		snap.CurrentOperation.PID = pid
+		snap.CurrentOperation.PGID = pid
+		return w.Save(snap)
+	})
+}
+
+func runObserved(ctx context.Context, runner *process.Runner, spec process.Spec, saveStart func(int) error) (process.Result, error, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	startSaved := make(chan error, 1)
+	spec.OnStart = func(pid int) {
+		// Keep the runner's deadline and stream draining independent of
+		// disk latency. This is the only writer during the invocation.
+		go func() {
+			err := saveStart(pid)
+			if err != nil {
+				cancel()
+			}
+			startSaved <- err
+		}()
+	}
+	result, err := runner.Run(ctx, spec)
+	if result.Started {
+		return result, err, <-startSaved
+	}
+	return result, err, nil
+}
+
+func processFailure(result process.Result, runErr error) (detail string, uncertain bool) {
+	switch {
+	case runErr != nil:
+		return shortMsg(runErr), true
+	case !result.Started:
+		return "not started: " + result.LaunchError, false
+	case result.Cleanup != process.CleanupConfirmed:
+		return "cleanup unconfirmed: " + result.CleanupDetail, true
+	case result.TimedOut:
+		return "timed out", false
+	case result.Cancelled:
+		return "cancelled", false
+	case result.Signaled:
+		return "exited by signal: " + result.Signal, false
+	case !result.Exited || result.ExitCode != 0:
+		return fmt.Sprintf("process exit %d", result.ExitCode), false
+	case result.StdoutTruncated || result.StderrTruncated:
+		return "output truncated", false
+	default:
+		return "", false
+	}
+}
+
+func finishProcess(w *state.Writer, snap state.Snapshot, result state.Result, clocks *activeClocks) error {
+	result.Attempt = snap.CurrentOperation.Attempt
+	result.GitProcesses = snap.CurrentOperation.GitProcesses
+	if err := w.StoreResult(result); err != nil {
 		return err
 	}
-	// Clear only when cleanup is confirmed; uncertain keeps the fence.
-	if cleanup != state.CleanupConfirmed {
+	snap.Revision++
+	op := snap.CurrentOperation
+	op.State = state.OpCompleted
+	op.Cleanup = result.Cleanup
+	op.CleanupDetail = result.CleanupDetail
+	op.SessionID = result.SessionID
+	snap.ResultRefs = append(snap.ResultRefs, result.Seq)
+	clocks.applyActive(&snap, result.TaskID)
+	if result.Cleanup == state.CleanupUncertain {
+		markUncertain(&snap, result.TaskID, result.DurationMs)
+	}
+	if err := w.Save(snap); err != nil {
+		return err
+	}
+	if result.Cleanup == state.CleanupUncertain {
 		return nil
 	}
 	return clearCompletedOp(w)

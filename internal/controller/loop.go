@@ -3,9 +3,12 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/FraOre/doit/internal/process"
 	"github.com/FraOre/doit/internal/state"
@@ -34,6 +37,7 @@ type InvocationRecord struct {
 // Outcome is the durable single-task result.
 type Outcome struct {
 	RunID         string
+	RunStatus     string
 	TaskID        string
 	TaskState     string
 	Candidate     string
@@ -93,21 +97,6 @@ func clampGate(lim validate.Limits, gate validate.Gate, remainingTask, remaining
 	return d
 }
 
-func ensureMap(m map[string]int) map[string]int {
-	if m == nil {
-		return map[string]int{}
-	}
-	return m
-}
-
-func copyTokens(v *int64) *int64 {
-	if v == nil {
-		return nil
-	}
-	n := *v
-	return &n
-}
-
 // RunSingleTask executes the first simulated single-task workflow. It
 // rejects multitask plans in this slice.
 func RunSingleTask(ctx context.Context, opts StartOptions) (*Outcome, error) {
@@ -136,547 +125,293 @@ func RunSingleTask(ctx context.Context, opts StartOptions) (*Outcome, error) {
 	}
 	defer w.Close()
 	runID := w.RunID()
-	runDir := state.RunDir(canonState, runID)
-	store, err := workspace.InitStore(ctx, res, runDir, opts.ParentEnv)
-	if err != nil {
-		return nil, err
-	}
-	runner := process.New()
-	// Initial task record.
+
 	snap := w.Snapshot()
 	snap.Revision++
 	snap.RunStatus = state.RunRunning
-	snap.Tasks = []state.TaskState{{ID: taskID, State: state.TaskPending}}
-	// Ensure reservation maps are non-nil for later increments.
-	if snap.Reservations.DeveloperAttempts == nil {
-		snap.Reservations.DeveloperAttempts = map[string]int{}
-	}
-	if snap.Reservations.LeadCorrections == nil {
-		snap.Reservations.LeadCorrections = map[string]int{}
-	}
-	if snap.Reservations.ReviewCycles == nil {
-		snap.Reservations.ReviewCycles = map[string]int{}
-	}
-	if snap.Sessions == nil {
-		snap.Sessions = map[string]string{}
-	}
-	if snap.Usage == nil {
-		snap.Usage = map[string]state.RoleUsage{}
-	}
+	snap.Tasks = []state.TaskState{{
+		ID: taskID, State: state.TaskPending, TaskParent: res.BaseCommit, Implementer: "developer",
+	}}
+	clocks := newActiveClocks(0, 0)
 	if err := w.Save(snap); err != nil {
 		return nil, err
 	}
-	// Prepare developer worktree from the current approved tip with a durable
-	// Git intent persisted before side effects. The intent preserves
-	// evidence for recovery and its durability failures are propagated.
-	// The run and task clocks start when the controller enters running and
-	// the task activates; all subsequent active accounting uses live clocks
-	// so sub-millisecond segments and controller work are accumulated
-	// before rounding.
-	clocks := newActiveClocks(0, 0)
-	if err := verifyExeIdentity(res.GitPath, res.GitSHA256); err != nil {
+	limits := approvalLimits(snap)
+	if clocks.remaining(limits) <= 0 {
+		if err := blockTask(w, nil, taskID, "limit_reached: active run budget exhausted before private Git setup", clocks); err != nil {
+			return nil, err
+		}
+		return singleTaskOutcome(w, nil, nil, clocks)
+	}
+	if _, err := runGitIntent(w, taskID, res.BaseCommit, "", "", clocks); err != nil {
 		return nil, err
 	}
-	gitSeq, err := runGitIntent(w, taskID, res.BaseCommit, "", clocks)
-	if err != nil {
+	start := time.Now()
+	workCtx, cancelWork, git := clocks.gitContext(ctx, w, limits)
+	store, err := workspace.InitStore(workCtx, res, state.RunDir(canonState, runID), opts.ParentEnv)
+	workErr := workCtx.Err()
+	cancelWork()
+	if git.err != nil {
+		return nil, git.err
+	}
+	if settleErr := finishSetup(ctx, w, store, "private Git store", "git init", start, workErr, err, clocks); settleErr != nil || err != nil {
+		if settleErr != nil {
+			return nil, settleErr
+		}
+		return singleTaskOutcome(w, store, nil, clocks)
+	}
+
+	clocks.startTask()
+	if _, err := runGitIntent(w, taskID, res.BaseCommit, "", "", clocks); err != nil {
 		return nil, err
 	}
-	gitStart := time.Now()
-	devPath, taskParent, err := store.PrepareDev(ctx, taskID, opts.ParentEnv)
-	gitDur := time.Since(gitStart)
-	gitDurMs := gitDur.Milliseconds()
-	if gitDurMs < 0 {
-		gitDurMs = 0
+	start = time.Now()
+	workCtx, cancelWork, git = clocks.gitContext(ctx, w, limits)
+	devPath, parent, err := store.PrepareDev(workCtx, taskID, opts.ParentEnv)
+	workErr = workCtx.Err()
+	cancelWork()
+	if git.err != nil {
+		return nil, git.err
 	}
-	if err != nil {
-		_ = completeGitIntent(w, gitSeq, taskID, res.BaseCommit, "", "workspace setup failed: "+shortMsg(err), gitDurMs, false, state.CleanupConfirmed, "process group empty", clocks)
-		return nil, err
+	if err == nil && parent != res.BaseCommit {
+		err = fmt.Errorf("controller: prepared worktree from unexpected tip %s", parent)
 	}
-	if err := completeGitIntent(w, gitSeq, taskID, res.BaseCommit, "", "workspace ready", gitDurMs, true, state.CleanupConfirmed, "process group empty", clocks); err != nil {
-		return nil, err
+	if settleErr := finishSetup(ctx, w, store, "developer checkout", "git worktree", start, workErr, err, clocks); settleErr != nil || err != nil {
+		if settleErr != nil {
+			return nil, settleErr
+		}
+		return singleTaskOutcome(w, store, nil, clocks)
 	}
 	snap = w.Snapshot()
 	snap.Revision++
-	for i := range snap.Tasks {
-		if snap.Tasks[i].ID == taskID {
-			snap.Tasks[i].State = state.TaskImplementing
-			snap.Tasks[i].WorkspacePath = devPath
-			snap.Tasks[i].TaskParent = taskParent
-			snap.Tasks[i].Implementer = "developer"
-		}
-	}
+	snap.Tasks[0].State = state.TaskImplementing
+	snap.Tasks[0].WorkspacePath = devPath
 	clocks.applyActive(&snap, taskID)
 	if err := w.Save(snap); err != nil {
 		return nil, err
 	}
-	lim := res.ApprovalDigest // placeholder to avoid unused; real limits below
-	_ = lim
-	cfg := res.Plan // placeholder
-	_ = cfg
-	limits := approvalLimits(w.Snapshot())
 
+	runner := process.New()
 	var invocations []InvocationRecord
-	// Track unknown usage per role when a token limit is configured.
-	unknownUsage := map[string]bool{}
-	// Track whether lead has taken over.
-	implementer := "developer"
-	candidate := ""
-	candidateParent := taskParent
-	lastHandoff := Handoff{}
-	hasHandoff := false
-	lastGateFailure := ""
-	reviewHead := ""
-	// Review session continuity: remember first review session to assert reuse.
-	// Main loop bounded by total paid budgets plus a safety margin.
-	for range 500 {
+	var handoff Handoff
+	var gateFailure, reviewHead string
+	for {
 		snap = w.Snapshot()
-		var tstate *state.TaskState
-		for i := range snap.Tasks {
-			if snap.Tasks[i].ID == taskID {
-				tstate = &snap.Tasks[i]
-				break
-			}
-		}
-		if tstate == nil {
-			return nil, fmt.Errorf("controller: task %q is missing", taskID)
-		}
-		if tstate.State == state.TaskApproved || tstate.State == state.TaskBlocked {
+		if ctx.Err() != nil {
+			err = pauseTask(w, taskID, "execution interrupted", clocks)
 			break
 		}
-		limits = approvalLimits(snap)
-		// Remaining active budgets from live monotonic clocks, accumulated
-		// before rounding so controller work reduces the next allowance.
-		remainingTask := clocks.remainingTask(limits)
-		remainingRun := clocks.remainingRun(limits)
-		if remainingTask <= 0 || remainingRun <= 0 {
-			if err := blockTask(w, store, taskID, "limit_reached: active budget exhausted", clocks); err != nil {
-				return nil, err
-			}
+		if clocks.remainingTask(limits) <= 0 || clocks.remainingRun(limits) <= 0 {
+			err = blockTask(w, store, taskID, "limit_reached: active budget exhausted", clocks)
 			break
 		}
-		// Decide implementer: switch once ordinary attempts are exhausted
-		// and mandatory defects remain.
-		snapRes := snap.Reservations
-		devAttempts := snapRes.DeveloperAttempts[taskID]
-		leadCorr := 0
-		if snapRes.LeadCorrections != nil {
-			leadCorr = snapRes.LeadCorrections[taskID]
-		}
-		_ = snapRes.ReviewCycles
-		defectsRemain := candidate == "" || lastGateFailure != "" || hasHandoff
-		// If developer budget is exhausted and defects remain, take over.
-		if implementer == "developer" && devAttempts >= limits.DevelopmentAttempts && defectsRemain {
-			// Need mandatory defects: gate failure or handoff. If no
-			// candidate yet (initial never ran?) defects remain true.
-			// Switch to lead if lead budget allows a path.
-			if leadCorr >= limits.TechnicalLeadCorrections {
-				if err := blockTask(w, store, taskID, "limit_reached: ordinary attempts exhausted and no lead corrections remain", clocks); err != nil {
-					return nil, err
-				}
-				break
-			}
-			// Require enough shared reviewer capacity for lead
-			// implementation plus the subsequent review: at least two
-			// reviewer invocations and one review cycle must remain.
-			// A single remaining invocation is insufficient and must block
-			// before buying the lead turn.
-			rc := 0
-			if snapRes.ReviewCycles != nil {
-				rc = snapRes.ReviewCycles[taskID]
-			}
-			if snapRes.ReviewerInvocations+2 > limits.ReviewerInvocations || rc+1 > limits.ReviewCycles {
-				if err := blockTask(w, store, taskID, "limit_reached: reviewer invocations exhausted", clocks); err != nil {
-					return nil, err
-				}
-				break
-			}
-			if lim := approvalLimits(snap); lim.ReviewerTokens != nil {
-				if unknownUsage["reviewer"] {
-					if err := blockTask(w, store, taskID, "usage_incomplete: reviewer token telemetry unknown", clocks); err != nil {
-						return nil, err
-					}
-					break
-				}
-				if usageSum(snap.Usage, "reviewer") >= *lim.ReviewerTokens {
-					if err := blockTask(w, store, taskID, "limit_reached: reviewer tokens exhausted", clocks); err != nil {
-						return nil, err
-					}
-					break
-				}
-			}
+		implementer := snap.Tasks[0].Implementer
+		if implementer == "developer" && snap.Reservations.DeveloperAttempts[taskID] >= limits.DevelopmentAttempts {
 			implementer = "lead"
-			// Persist implementer role before next paid turn.
-			nxt := w.Snapshot()
-			nxt.Revision++
-			for i := range nxt.Tasks {
-				if nxt.Tasks[i].ID == taskID {
-					nxt.Tasks[i].Implementer = "lead"
-					nxt.Tasks[i].State = state.TaskCorrecting
-				}
-			}
-			clocks.applyActive(&nxt, taskID)
-			if err := w.Save(nxt); err != nil {
-				return nil, err
-			}
-			continue
 		}
-		// If implementer is lead and lead budget exhausted with defects,
-		// block.
-		if implementer == "lead" && leadCorr >= limits.TechnicalLeadCorrections && defectsRemain && candidateNeedsWork(snap, taskID) {
-			// Only block if the last phase actually failed. If the last
-			// candidate passed gates and review is pending, do not block
-			// here; let review proceed.
-			// candidateNeedsWork checks whether approval is still outstanding.
-			if err := blockTask(w, store, taskID, "limit_reached: lead corrections exhausted", clocks); err != nil {
-				return nil, err
+		role := state.RoleDeveloper
+		requiredReviews := 1
+		if implementer == "lead" {
+			role = state.RoleReviewer
+			requiredReviews = 2 // Lead implementation shares the reviewer budget.
+			if snap.Reservations.LeadCorrections[taskID] >= limits.TechnicalLeadCorrections {
+				err = blockTask(w, store, taskID, "limit_reached: lead corrections exhausted", clocks)
+				break
 			}
+		} else if snap.Reservations.DeveloperInvocations >= limits.DeveloperInvocations {
+			err = blockTask(w, store, taskID, "limit_reached: developer invocations exhausted", clocks)
 			break
 		}
-		// Next is an implementation turn (developer or lead).
-		// Check invocation and task counters before buying the turn.
-		if implementer == "developer" {
-			if devAttempts >= limits.DevelopmentAttempts {
-				// No ordinary path; will switch above on next iteration if
-				// defects remain, else block.
-				if err := blockTask(w, store, taskID, "limit_reached: development attempts exhausted", clocks); err != nil {
-					return nil, err
-				}
+		if reason := reviewCapacity(snap, limits, taskID, requiredReviews); reason != "" {
+			err = blockTask(w, store, taskID, reason, clocks)
+			break
+		}
+		if reason := usageHold(snap.Usage[state.RoleReviewer], limits.ReviewerTokens); reason != "" {
+			err = pauseTask(w, taskID, "reviewer "+reason, clocks)
+			break
+		}
+		if role == state.RoleDeveloper {
+			if reason := usageHold(snap.Usage[role], limits.DeveloperTokens); reason != "" {
+				err = pauseTask(w, taskID, "developer "+reason, clocks)
 				break
-			}
-			if snapRes.DeveloperInvocations >= limits.DeveloperInvocations {
-				if err := blockTask(w, store, taskID, "limit_reached: developer invocations exhausted", clocks); err != nil {
-					return nil, err
-				}
-				break
-			}
-			if limits.DeveloperTokens != nil {
-				if unknownUsage["developer"] {
-					if err := blockTask(w, store, taskID, "usage_incomplete: developer token telemetry unknown", clocks); err != nil {
-						return nil, err
-					}
-					break
-				}
-				if usageSum(snap.Usage, "developer") >= *limits.DeveloperTokens {
-					if err := blockTask(w, store, taskID, "limit_reached: developer tokens exhausted", clocks); err != nil {
-						return nil, err
-					}
-					break
-				}
-			}
-		} else {
-			if leadCorr >= limits.TechnicalLeadCorrections {
-				if err := blockTask(w, store, taskID, "limit_reached: lead corrections exhausted", clocks); err != nil {
-					return nil, err
-				}
-				break
-			}
-			if snapRes.ReviewerInvocations >= limits.ReviewerInvocations {
-				if err := blockTask(w, store, taskID, "limit_reached: reviewer invocations exhausted", clocks); err != nil {
-					return nil, err
-				}
-				break
-			}
-			if limits.ReviewerTokens != nil {
-				if unknownUsage["reviewer"] {
-					if err := blockTask(w, store, taskID, "usage_incomplete: reviewer token telemetry unknown", clocks); err != nil {
-						return nil, err
-					}
-					break
-				}
-				if usageSum(snap.Usage, "reviewer") >= *limits.ReviewerTokens {
-					if err := blockTask(w, store, taskID, "limit_reached: reviewer tokens exhausted", clocks); err != nil {
-						return nil, err
-					}
-					break
-				}
 			}
 		}
-		// Run one implementation turn.
-		turnOut, err := runImplementationTurn(ctx, &runImplArgs{
-			w: w, store: store, runner: runner,
-			task: task, taskID: taskID, implementer: implementer,
-			parentEnv: opts.ParentEnv, dev: opts.Developer,
-			remainingTask: remainingTask, remainingRun: remainingRun,
-			lastHandoff: lastHandoff, hasHandoff: hasHandoff,
-			lastGateFailure: lastGateFailure,
-			clocks:          clocks, unknownUsage: unknownUsage,
+		if implementer != snap.Tasks[0].Implementer {
+			snap.Revision++
+			snap.Tasks[0].Implementer = implementer
+			snap.Tasks[0].State = state.TaskCorrecting
+			clocks.applyActive(&snap, taskID)
+			if err := w.Save(snap); err != nil {
+				return nil, err
+			}
+		}
+		turn, err := runImplementationTurn(ctx, &runImplArgs{
+			w: w, store: store, runner: runner, task: task, taskID: taskID, implementer: implementer,
+			parentEnv: opts.ParentEnv, dev: opts.Developer, clocks: clocks,
+			lastHandoff: handoff, lastGateFailure: gateFailure,
 		})
 		if err != nil {
 			return nil, err
 		}
-		invocations = append(invocations, turnOut.record)
-		if turnOut.unknownTokens {
-			if implementer == "developer" {
-				unknownUsage["developer"] = true
-			} else {
-				unknownUsage["reviewer"] = true
-			}
+		if turn.record.Seq != 0 {
+			invocations = append(invocations, turn.record)
 		}
-		// Envelope blocked -> task blocked.
-		if turnOut.blocked {
-			if err := blockTask(w, store, taskID, turnOut.blockReason, clocks); err != nil {
-				return nil, err
-			}
-			break
-		}
-		if turnOut.launchFailed {
-			// Safely settled invocation failure: apply correction policy
-			// with compact diagnostics. Consumed attempt already.
-			lastGateFailure = turnOut.diagnostics
-			hasHandoff = false
-			// If no path remains, block on next iteration via budget checks.
-			// Detect terminal exhaustion early.
-			snap2 := w.Snapshot()
-			devA := snap2.Reservations.DeveloperAttempts[taskID]
-			leadC := 0
-			if snap2.Reservations.LeadCorrections != nil {
-				leadC = snap2.Reservations.LeadCorrections[taskID]
-			}
-			lim2 := approvalLimits(snap2)
-			if implementer == "developer" && devA >= lim2.DevelopmentAttempts && leadC >= lim2.TechnicalLeadCorrections {
-				if err := blockTask(w, store, taskID, "limit_reached: no correction path after invocation failure", clocks); err != nil {
-					return nil, err
-				}
-				break
-			}
-			if implementer == "lead" && leadC >= lim2.TechnicalLeadCorrections {
-				if err := blockTask(w, store, taskID, "limit_reached: no correction path after lead invocation failure", clocks); err != nil {
-					return nil, err
-				}
-				break
-			}
-			continue
-		}
-		if turnOut.uncertain {
-			// Uncertain execution preserves the fence; stop with workspace
-			// intact and correction role preserved.
-			if err := blockTask(w, store, taskID, "process_uncertain: implementation cleanup uncertain", clocks); err != nil {
-				return nil, err
-			}
-			break
-		}
-		candidate = turnOut.candidate
-		candidateParent = turnOut.taskParent
-		candidateAttempt := turnOut.attempt
-		// Reset per-candidate failure state; gates will repopulate.
-		lastGateFailure = ""
-		hasHandoff = false
-		// Run mandatory gates with no agent active. Each sealed attempt
-		// gets a fresh attempt-scoped checkout so identical commits still
-		// run the full suite.
-		gateOut, err := runGateSuite(ctx, &runGateArgs{
-			w: w, store: store, runner: runner,
-			task: task, taskID: taskID, candidate: candidate, taskParent: candidateParent,
-			parentEnv: opts.ParentEnv, attempt: candidateAttempt, clocks: clocks,
-		})
-		if err != nil {
-			return nil, err
-		}
-		invocations = append(invocations, gateOut.records...)
-		if gateOut.uncertain {
-			if err := blockTask(w, store, taskID, "process_uncertain: verification cleanup uncertain", clocks); err != nil {
-				return nil, err
-			}
-			break
-		}
-		if !gateOut.passed {
-			lastGateFailure = gateOut.failureDetail
-			// Failed gate skips review. Apply correction policy: if
-			// another correction and review are possible, continue;
-			// otherwise block. Budget checks at the top will block when
-			// no path remains; detect terminal case now for a stable
-			// reason.
-			snap2 := w.Snapshot()
-			if !canCorrect(snap2, taskID, implementer) {
-				if err := blockTask(w, store, taskID, "limit_reached: "+lastGateFailure, clocks); err != nil {
-					return nil, err
-				}
-				break
-			}
-			continue
-		}
-		// Gates passed: request structured review. First and retried
-		// lead-candidate reviews use the independent review policy.
-		independent := implementer == "lead"
-		// Check applicable invocation, cycle, duration and usage limits
-		// before every paid review intent, including the first review.
-		{
-			snap2 := w.Snapshot()
-			lim2 := approvalLimits(snap2)
-			if reason := checkReviewLimits(snap2, lim2, taskID, unknownUsage); reason != "" {
-				if err := blockTask(w, store, taskID, reason, clocks); err != nil {
-					return nil, err
-				}
-				break
-			}
-			liveTask := clocks.remainingTask(lim2)
-			liveRun := clocks.remainingRun(lim2)
-			if liveTask <= 0 || liveRun <= 0 {
-				if err := blockTask(w, store, taskID, "limit_reached: active budget exhausted", clocks); err != nil {
-					return nil, err
-				}
-				break
-			}
-		}
-		revOut, err := runReviewTurn(ctx, &runReviewArgs{
-			w: w, store: store, runner: runner,
-			task: task, taskID: taskID, candidate: candidate, taskParent: candidateParent,
-			parentEnv: opts.ParentEnv, reviewer: opts.Reviewer,
-			remainingTask: clocks.remainingTask(limits), remainingRun: clocks.remainingRun(limits),
-			implementer: implementer, independent: independent, reviewHead: &reviewHead,
-			clocks: clocks, unknownUsage: unknownUsage,
-		})
-		if err != nil {
-			return nil, err
-		}
-		// A limit-block without reservation carries no invocation record.
-		if revOut.verdict == "blocked" && revOut.reviewSeq == 0 && revOut.record.Seq == 0 {
-			if err := blockTask(w, store, taskID, revOut.blockReason, clocks); err != nil {
-				return nil, err
-			}
-			break
-		}
-		invocations = append(invocations, revOut.record)
-		if revOut.unknownTokens {
-			unknownUsage["reviewer"] = true
-		}
-		if revOut.launchFailed || revOut.malformed {
-			// Retryable review failure or invalid verdict under an
-			// established protocol: retry on the same candidate if a
-			// review cycle remains, else block.
-			snap2 := w.Snapshot()
-			rc := 0
-			if snap2.Reservations.ReviewCycles != nil {
-				rc = snap2.Reservations.ReviewCycles[taskID]
-			}
-			lim2 := approvalLimits(snap2)
-			if rc >= lim2.ReviewCycles || snap2.Reservations.ReviewerInvocations >= lim2.ReviewerInvocations {
-				if err := blockTask(w, store, taskID, "limit_reached: review retries exhausted", clocks); err != nil {
-					return nil, err
-				}
-				break
-			}
-			if reason := checkReviewLimits(snap2, lim2, taskID, unknownUsage); reason != "" {
-				if err := blockTask(w, store, taskID, reason, clocks); err != nil {
-					return nil, err
-				}
-				break
-			}
-			// Stay on the same candidate and retry review.
-			// Preserve candidate for the next loop's review retry by
-			// priming a synthetic correction state that re-enters review
-			// without a new implementation. Simplest: run review again
-			// immediately in the next iteration by stashing the candidate
-			// and skipping implementation. We implement retry by looping
-			// to a direct review retry here. The exact ordered gate suite
-			// is carried through retries, never recomputed.
-			retryOut, err := retryReviewUntilVerdict(ctx, w, store, runner, task, taskID, candidate, candidateParent, opts.ParentEnv, opts.Reviewer, &invocations, unknownUsage, &reviewHead, gateOut.gateSeqs, clocks)
+		if turn.uncertain {
+			err = integrityHold(w, taskID, "process_uncertain: "+turn.diagnostics, clocks)
 			if err != nil {
 				return nil, err
 			}
-			if retryOut.approved {
-				candidate = retryOut.candidate
-				candidateParent = retryOut.taskParent
-				if err := publishApproved(ctx, w, store, task, taskID, candidate, candidateParent, retryOut.gateSeqs, retryOut.reviewSeq, candidateAttempt, clocks); err != nil {
-					return nil, err
-				}
-				break
-			}
-			if retryOut.terminal != "" {
-				break
-			}
-			if retryOut.handoffValid {
-				lastHandoff = retryOut.handoff
-				hasHandoff = true
-				lastGateFailure = ""
-				if !canCorrect(w.Snapshot(), taskID, implementer) {
-					if err := blockTask(w, store, taskID, "limit_reached: correction budget exhausted after review", clocks); err != nil {
-						return nil, err
-					}
-					break
-				}
-				continue
-			}
-			// If retry helper blocked, state already reflects it.
 			break
 		}
-		if revOut.uncertain {
-			if err := blockTask(w, store, taskID, "process_uncertain: review cleanup uncertain", clocks); err != nil {
+		if ctx.Err() != nil {
+			if err := pauseTask(w, taskID, "execution interrupted", clocks); err != nil {
 				return nil, err
 			}
 			break
 		}
-		switch revOut.verdict {
-		case "approved":
-			if err := publishApproved(ctx, w, store, task, taskID, candidate, candidateParent, gateOut.gateSeqs, revOut.reviewSeq, candidateAttempt, clocks); err != nil {
+		if turn.blocked {
+			if err := blockTask(w, store, taskID, turn.blockReason, clocks); err != nil {
 				return nil, err
 			}
-		case "changes_requested":
-			lastHandoff = revOut.handoff
-			hasHandoff = true
-			lastGateFailure = ""
-			snap2 := w.Snapshot()
-			if !canCorrect(snap2, taskID, implementer) {
-				if err := blockTask(w, store, taskID, "limit_reached: correction budget exhausted after review", clocks); err != nil {
-					return nil, err
-				}
-				break
-			}
-			// Next loop will implement a correction (possibly with
-			// takeover if ordinary attempts are now exhausted).
+			break
+		}
+		if turn.launchFailed {
+			// Retain the last review handoff until another candidate is
+			// ready. The fresh correction also gets this failure evidence.
+			gateFailure = turn.diagnostics
 			continue
-		case "blocked":
-			if err := blockTask(w, store, taskID, revOut.blockReason, clocks); err != nil {
+		}
+		handoff, gateFailure = Handoff{}, ""
+		gates, err := runGateSuite(ctx, &runGateArgs{
+			w: w, store: store, runner: runner, task: task, taskID: taskID,
+			candidate: turn.candidate, taskParent: turn.taskParent, attempt: turn.attempt,
+			parentEnv: opts.ParentEnv, clocks: clocks,
+		})
+		if err != nil {
+			return nil, err
+		}
+		invocations = append(invocations, gates.records...)
+		if gates.uncertain {
+			if err := integrityHold(w, taskID, "process_uncertain: "+gates.failureDetail, clocks); err != nil {
 				return nil, err
 			}
+			break
 		}
-		// After approval or block, exit loop; state check at top will end.
-		snap = w.Snapshot()
-		for _, t := range snap.Tasks {
-			if t.ID == taskID && (t.State == state.TaskApproved || t.State == state.TaskBlocked) {
-				goto done
+		if ctx.Err() != nil {
+			if err := pauseTask(w, taskID, "execution interrupted", clocks); err != nil {
+				return nil, err
 			}
+			break
+		}
+		if !gates.passed {
+			if gates.blocked {
+				if err := blockTask(w, store, taskID, gates.failureDetail, clocks); err != nil {
+					return nil, err
+				}
+				break
+			}
+			gateFailure = gates.failureDetail
+			continue
+		}
+
+		for {
+			review, err := runReviewTurn(ctx, &runReviewArgs{
+				w: w, store: store, runner: runner, task: task, taskID: taskID, candidate: turn.candidate,
+				taskParent: turn.taskParent, attempt: turn.attempt, parentEnv: opts.ParentEnv, reviewer: opts.Reviewer,
+				independent: implementer == "lead", reviewHead: &reviewHead, clocks: clocks,
+			})
+			if err != nil {
+				return nil, err
+			}
+			if review.record.Seq != 0 {
+				invocations = append(invocations, review.record)
+			}
+			switch {
+			case review.uncertain:
+				err = integrityHold(w, taskID, "process_uncertain: "+review.diagnostics, clocks)
+			case ctx.Err() != nil:
+				err = pauseTask(w, taskID, "execution interrupted", clocks)
+			case review.pauseReason != "":
+				err = pauseTask(w, taskID, review.pauseReason, clocks)
+			case review.launchFailed || review.malformed:
+				continue
+			case review.verdict == "changes_requested":
+				handoff = review.handoff
+			case review.verdict == "approved":
+				err = publishApproved(ctx, w, store, task, taskID, turn.candidate, turn.taskParent, gates.gateSeqs, review.reviewSeq, turn.attempt, clocks, opts.ParentEnv)
+			default:
+				err = blockTask(w, store, taskID, review.blockReason, clocks)
+			}
+			if err != nil {
+				return nil, err
+			}
+			break
+		}
+		if w.Snapshot().RunStatus != state.RunRunning {
+			break
 		}
 	}
-done:
+	if err != nil {
+		return nil, err
+	}
+	return singleTaskOutcome(w, store, invocations, clocks)
+}
+
+func finishSetup(ctx context.Context, w *state.Writer, store *workspace.Store, step, mutation string, start time.Time, workErr, setupErr error, clocks *activeClocks) error {
+	op := w.Snapshot().CurrentOperation
+	detail := step + " ready"
+	cleanup, _ := gitCleanup(w)
+	if setupErr != nil {
+		detail = step + ": " + shortMsg(setupErr)
+		if cleanup == state.CleanupConfirmed && (gitCommandStarted(w, mutation) || (store != nil && workErr == nil)) {
+			return errors.Join(setupErr, pauseTask(w, op.TaskID, step+" setup requires reconciliation: "+shortMsg(setupErr), clocks))
+		}
+	}
+	if err := completeGitIntent(w, op.Seq, op.TaskID, op.TaskParent, "", detail, time.Since(start).Milliseconds(), setupErr == nil, clocks); err != nil || setupErr == nil {
+		return err
+	}
+	switch {
+	case cleanup == state.CleanupUncertain:
+		return integrityHold(w, op.TaskID, "process_uncertain: "+detail, clocks)
+	case ctx.Err() != nil:
+		return pauseTask(w, op.TaskID, "execution interrupted", clocks)
+	case workErr == context.DeadlineExceeded:
+		return blockTask(w, store, op.TaskID, "limit_reached: active budget exhausted before "+step+" setup", clocks)
+	default:
+		return errors.Join(setupErr, saveStop(w, op.TaskID, detail, state.RunFailed, clocks))
+	}
+}
+
+func singleTaskOutcome(w *state.Writer, store *workspace.Store, invocations []InvocationRecord, clocks *activeClocks) (*Outcome, error) {
 	final := w.Snapshot()
-	var ftask state.TaskState
-	for _, t := range final.Tasks {
-		if t.ID == taskID {
-			ftask = t
-		}
-	}
+	ftask := final.Tasks[0]
 	tip := ""
-	if store != nil {
-		if v, err := store.ApprovedTip(ctx, opts.ParentEnv); err == nil {
-			tip = v
+	if store != nil && !final.HasUnresolvedExecution() {
+		expected := ftask.TaskParent
+		if ftask.State == state.TaskApproved {
+			expected = ftask.Candidate
+		}
+		if err := store.CheckApprovedTip(expected); err != nil {
+			if final.RunStatus == state.RunCompleted || final.RunStatus == state.RunCompletedWithBlocked {
+				return nil, fmt.Errorf("controller: cannot report approved tip: %w", err)
+			}
+			if err := holdApprovedTip(w, ftask.ID, expected, err, clocks); err != nil {
+				return nil, err
+			}
+			final = w.Snapshot()
+			ftask = final.Tasks[0]
+		} else {
+			tip = expected
 		}
 	}
-	out := &Outcome{
-		RunID:         runID,
-		TaskID:        taskID,
-		TaskState:     ftask.State,
-		Candidate:     ftask.Candidate,
-		TaskParent:    ftask.TaskParent,
-		ApprovedTip:   tip,
-		BlockReason:   ftask.BlockReason,
-		GateHistory:   append([]state.GateEvidence{}, final.GateHistory...),
-		ReviewHistory: append([]state.VerdictEvidence{}, final.ReviewHistory...),
-		Reservations:  final.Reservations,
-		Usage:         final.Usage,
-		Invocations:   invocations,
-		RunActiveMs:   final.RunActiveMs,
-		TaskActiveMs:  ftask.ActiveMs,
-	}
-	if ftask.State == state.TaskApproved && tip != "" && ftask.Candidate != "" {
-		out.Candidate = ftask.Candidate
-		if tip == ftask.Candidate || (ftask.Candidate == ftask.TaskParent) {
-			// NoChange or change both record the verified candidate.
-			out.NoChange = ftask.Candidate == ftask.TaskParent
-		}
-	}
-	// The published checkpoint must be the exact verified and reviewed candidate.
-	return out, nil
+	return &Outcome{
+		RunID: final.RunID, RunStatus: final.RunStatus, TaskID: ftask.ID, TaskState: ftask.State,
+		Candidate: ftask.Candidate, TaskParent: ftask.TaskParent, ApprovedTip: tip,
+		NoChange:    ftask.State == state.TaskApproved && ftask.Candidate == ftask.TaskParent,
+		BlockReason: ftask.BlockReason, GateHistory: final.GateHistory, ReviewHistory: final.ReviewHistory,
+		Reservations: final.Reservations, Usage: final.Usage, Invocations: invocations,
+		RunActiveMs: final.RunActiveMs, TaskActiveMs: ftask.ActiveMs,
+	}, nil
 }
 
 func approvalLimits(snap state.Snapshot) validate.Limits {
@@ -693,107 +428,71 @@ func approvalLimits(snap state.Snapshot) validate.Limits {
 	return lim
 }
 
-func usageSum(m map[string]state.RoleUsage, role string) int64 {
-	u, ok := m[role]
-	if !ok {
-		return 0
+func usageHold(usage state.RoleUsage, limit *int64) string {
+	if limit == nil {
+		return ""
 	}
-	return u.InputTokens + u.OutputTokens
+	if usage.Incomplete {
+		return "usage_incomplete: token telemetry unknown"
+	}
+	if usage.InputTokens >= *limit || usage.OutputTokens >= *limit-usage.InputTokens {
+		return "limit_reached: tokens exhausted"
+	}
+	return ""
 }
 
-func remainingTaskFor(w *state.Writer, taskID string) time.Duration {
+func reviewCapacity(snap state.Snapshot, lim validate.Limits, taskID string, invocations int) string {
+	if snap.Reservations.ReviewerInvocations+invocations > lim.ReviewerInvocations {
+		return "limit_reached: reviewer invocations exhausted"
+	}
+	if snap.Reservations.ReviewCycles[taskID] >= lim.ReviewCycles {
+		return "limit_reached: review cycles exhausted"
+	}
+	return ""
+}
+
+func blockTask(w *state.Writer, store *workspace.Store, taskID, reason string, clocks *activeClocks) error {
+	if store != nil {
+		expected := candidateParentOf(w, taskID)
+		if err := store.CheckApprovedTip(expected); err != nil {
+			return holdApprovedTip(w, taskID, expected, err, clocks)
+		}
+	}
+	return saveStop(w, taskID, reason, state.RunCompletedWithBlocked, clocks)
+}
+
+func holdApprovedTip(w *state.Writer, taskID, expected string, cause error, clocks *activeClocks) error {
+	if _, err := saveGitIntent(w, taskID, expected, "", "", clocks); err != nil {
+		return err
+	}
+	return integrityHold(w, taskID, "approved tip integrity: "+shortMsg(cause), clocks)
+}
+
+func pauseTask(w *state.Writer, taskID, reason string, clocks *activeClocks) error {
+	return saveStop(w, taskID, reason, state.RunPaused, clocks)
+}
+
+func saveStop(w *state.Writer, taskID, reason, runStatus string, clocks *activeClocks) error {
 	snap := w.Snapshot()
-	lim := approvalLimits(snap)
-	var tms int64
-	for _, t := range snap.Tasks {
-		if t.ID == taskID {
-			tms = t.ActiveMs
-		}
-	}
-	return lim.TaskTimeout - time.Duration(tms)*time.Millisecond
-}
-
-func remainingRunFor(w *state.Writer) time.Duration {
-	snap := w.Snapshot()
-	lim := approvalLimits(snap)
-	return lim.RunTimeout - time.Duration(snap.RunActiveMs)*time.Millisecond
-}
-
-func candidateNeedsWork(snap state.Snapshot, taskID string) bool {
-	for _, t := range snap.Tasks {
-		if t.ID == taskID {
-			return t.State != state.TaskApproved && t.State != state.TaskBlocked
-		}
-	}
-	return true
-}
-
-func canCorrect(snap state.Snapshot, taskID, implementer string) bool {
-	lim := approvalLimits(snap)
-	devA := snap.Reservations.DeveloperAttempts[taskID]
-	leadC := 0
-	if snap.Reservations.LeadCorrections != nil {
-		leadC = snap.Reservations.LeadCorrections[taskID]
-	}
-	rc := 0
-	if snap.Reservations.ReviewCycles != nil {
-		rc = snap.Reservations.ReviewCycles[taskID]
-	}
-	// Need at least one future implementation and one future review.
-	// Ordinary corrections need one reviewer invocation for the review;
-	// takeover needs two (lead implementation plus the subsequent review).
-	hasOneReview := rc < lim.ReviewCycles && snap.Reservations.ReviewerInvocations < lim.ReviewerInvocations
-	hasTakeoverReview := rc+1 <= lim.ReviewCycles && snap.Reservations.ReviewerInvocations+2 <= lim.ReviewerInvocations
-	if implementer == "developer" {
-		if devA < lim.DevelopmentAttempts && hasOneReview {
-			return true
-		}
-		// Takeover path requires shared capacity for lead plus review.
-		if devA >= lim.DevelopmentAttempts && leadC < lim.TechnicalLeadCorrections && hasTakeoverReview {
-			return true
-		}
-		return false
-	}
-	return leadC < lim.TechnicalLeadCorrections && hasOneReview
-}
-
-func blockTask(w *state.Writer, store *workspace.Store, taskID, reason string, clocks ...*activeClocks) error {
-	nxt := w.Snapshot()
-	nxt.Revision++
-	for i := range nxt.Tasks {
-		if nxt.Tasks[i].ID == taskID {
-			nxt.Tasks[i].State = state.TaskBlocked
-			nxt.Tasks[i].BlockReason = reason
-			if nxt.Tasks[i].Summary == "" {
-				nxt.Tasks[i].Summary = reason
+	snap.Revision++
+	snap.RunStatus = runStatus
+	for i := range snap.Tasks {
+		if snap.Tasks[i].ID == taskID {
+			snap.Tasks[i].BlockReason = boundedText(reason, 4096)
+			if runStatus == state.RunCompletedWithBlocked {
+				snap.Tasks[i].State = state.TaskBlocked
 			}
 		}
 	}
-	// Preserve correction role (Implementer) and spent reservations by
-	// leaving them untouched. Clear only a non-fenced operation; if an
-	// uncertain operation fences, keep it to preserve the fence.
-	if nxt.CurrentOperation != nil && nxt.CurrentOperation.State == state.OpCompleted && nxt.CurrentOperation.Cleanup == state.CleanupConfirmed {
-		// Operation already resolved; keep refs.
-	} else if nxt.CurrentOperation != nil && nxt.HasUnresolvedExecution() {
-		// Keep the fence; do not clear uncertain execution.
-	} else {
-		// No unresolved fence; clear any quiescent intent.
-		if nxt.CurrentOperation != nil && !nxt.HasUnresolvedExecution() {
-			// Keep completed confirmed ops referenced; clearing is only
-			// safe when the outcome is recorded. For a simple block with
-			// no pending intent, nil is fine.
-			if nxt.CurrentOperation.State != state.OpCompleted {
-				nxt.CurrentOperation = nil
-			}
-		}
+	clocks.applyActive(&snap, taskID)
+	return w.Save(snap)
+}
+
+func integrityHold(w *state.Writer, taskID, reason string, clocks *activeClocks) error {
+	if !w.Snapshot().HasUnresolvedExecution() {
+		return fmt.Errorf("controller: missing durable intent for integrity hold: %s", reason)
 	}
-	if len(clocks) > 0 && clocks[0] != nil {
-		clocks[0].applyActive(&nxt, taskID)
-	}
-	if nxt.RunStatus == state.RunRunning || nxt.RunStatus == state.RunCreated {
-		nxt.RunStatus = state.RunCompletedWithBlocked
-	}
-	return w.Save(nxt)
+	return pauseTask(w, taskID, reason, clocks)
 }
 
 // runImplArgs bundles one implementation turn.
@@ -806,920 +505,250 @@ type runImplArgs struct {
 	implementer     string
 	parentEnv       []string
 	dev             *FakeDeveloper
-	remainingTask   time.Duration
-	remainingRun    time.Duration
 	lastHandoff     Handoff
-	hasHandoff      bool
 	lastGateFailure string
 	clocks          *activeClocks
-	unknownUsage    map[string]bool
 }
 
 type runImplOut struct {
-	record        InvocationRecord
-	candidate     string
-	taskParent    string
-	attempt       string
-	blocked       bool
-	blockReason   string
-	launchFailed  bool
-	diagnostics   string
-	uncertain     bool
-	unknownTokens bool
+	record       InvocationRecord
+	candidate    string
+	taskParent   string
+	attempt      string
+	blocked      bool
+	blockReason  string
+	launchFailed bool
+	diagnostics  string
+	uncertain    bool
 }
 
 func runImplementationTurn(ctx context.Context, a *runImplArgs) (*runImplOut, error) {
-	w, store, runner := a.w, a.store, a.runner
+	w := a.w
 	snap := w.Snapshot()
 	lim := approvalLimits(snap)
-	deadline := clampAgent(lim, a.remainingTask, a.remainingRun)
-	if deadline <= 0 {
-		return nil, fmt.Errorf("controller: no active budget for implementation")
+	knownParent := candidateParentOf(w, a.taskID)
+	devPath := a.store.DevPath(a.taskID)
+	role, key, policy := state.RoleDeveloper, devSessionKey(a.taskID), snap.Approval.Config.Sessions.Developer
+	cfg, exe, hash := snap.Approval.Config.Developer, snap.Approval.DevPath, snap.Approval.DevSHA256
+	if a.implementer == "lead" {
+		role, key, policy = state.RoleReviewer, leadSessionKey(a.taskID), snap.Approval.Config.Sessions.LeadImplementation
+		cfg, exe, hash = snap.Approval.Config.Reviewer, snap.Approval.RevPath, snap.Approval.RevSHA256
 	}
-	// Recheck approved executable identities before use. A replaced binary
-	// must never run as the approved one.
-	devExe := snap.Approval.DevPath
-	devHash := snap.Approval.DevSHA256
-	revExe := snap.Approval.RevPath
-	revHash := snap.Approval.RevSHA256
-	if a.implementer == "developer" {
-		if err := verifyExeIdentity(devExe, devHash); err != nil {
-			return &runImplOut{blocked: true, blockReason: "executable drift: developer executable identity mismatch"}, nil
-		}
-	} else {
-		if err := verifyExeIdentity(revExe, revHash); err != nil {
-			return &runImplOut{blocked: true, blockReason: "executable drift: lead executable identity mismatch"}, nil
-		}
-	}
+	phase := phaseFor(a.implementer)
 	if err := verifyExeIdentity(snap.Approval.GitPath, snap.Approval.GitSHA256); err != nil {
-		return &runImplOut{blocked: true, blockReason: "executable drift: git executable identity mismatch"}, nil
+		return &runImplOut{blocked: true, blockReason: shortMsg(err)}, nil
 	}
-	allowMs := deadline.Milliseconds()
-	seq := snap.OpSeqHighWater + 1
-	knownParent := ""
-	for _, t := range snap.Tasks {
-		if t.ID == a.taskID {
-			knownParent = t.TaskParent
+	checkSeq, err := runGitIntent(w, a.taskID, knownParent, "", "", a.clocks)
+	if err != nil {
+		return nil, err
+	}
+	checkStart := time.Now()
+	workCtx, cancelWork, git := a.clocks.gitContext(ctx, w, lim)
+	err = a.store.CheckDev(workCtx, a.taskID, knownParent, a.parentEnv)
+	workExpired := workCtx.Err() != nil
+	cancelWork()
+	if git.err != nil {
+		return nil, git.err
+	}
+	if errors.Is(err, workspace.ErrApprovedTipChanged) {
+		// Retain the Git intent until the operator reconciles the ref.
+		return &runImplOut{uncertain: true, diagnostics: shortMsg(err)}, nil
+	}
+	checkDetail := "implementation checkout validated"
+	if err != nil {
+		checkDetail = "implementation checkout: " + shortMsg(err)
+	}
+	if saveErr := completeGitIntent(w, checkSeq, a.taskID, knownParent, "", checkDetail, time.Since(checkStart).Milliseconds(), err == nil, a.clocks); saveErr != nil {
+		return nil, saveErr
+	}
+	if err != nil {
+		if a.store.ExecutionUncertain() {
+			return &runImplOut{uncertain: true, diagnostics: "implementation checkout inspection: " + shortMsg(err)}, nil
 		}
-	}
-	var op *state.Operation
-	if a.implementer == "developer" {
-		op = state.PaidIntent(seq, state.OpDevelop, a.taskID, state.RoleDeveloper, allowMs)
-	} else {
-		op = state.PaidLeadIntent(seq, a.taskID, allowMs)
-	}
-	op.TaskParent = knownParent
-	// Session policy.
-	sessCfg := snap.Approval.Config.Sessions
-	if sessCfg.Developer == "" {
-		sessCfg.Developer = "fresh"
-	}
-	if sessCfg.LeadImplementation == "" {
-		sessCfg.LeadImplementation = "fresh"
-	}
-	var resumeID, sessKey string
-	if a.implementer == "developer" {
-		sessKey = devSessionKey(a.taskID)
-		if sessCfg.Developer == "reuse" {
-			if v, ok := snap.Sessions[sessKey]; ok && v != "" {
-				resumeID = v
-			}
+		if workExpired {
+			return &runImplOut{blocked: true, blockReason: "limit_reached: active budget exhausted before implementation"}, nil
 		}
-	} else {
-		sessKey = leadSessionKey(a.taskID)
-		if sessCfg.LeadImplementation == "reuse" {
-			if v, ok := snap.Sessions[sessKey]; ok && v != "" {
-				resumeID = v
-			}
-		}
+		return &runImplOut{blocked: true, blockReason: "implementation checkout drift: " + shortMsg(err)}, nil
 	}
-	// Enforce implementation/review separation even after override: the
-	// implementation resume must never equal a stored review session.
-	for _, k := range []string{revSessionKey(a.taskID), indepSessionKey(a.taskID)} {
-		if v, ok := snap.Sessions[k]; ok && v != "" && resumeID != "" && v == resumeID {
-			return nil, fmt.Errorf("controller: implementation and review sessions must remain separate")
-		}
+	if err := verifyExeIdentity(exe, hash); err != nil {
+		return &runImplOut{blocked: true, blockReason: shortMsg(err)}, nil
 	}
-	// Atomically persist intent and reservation before any paid spawn.
-	// The root-wide fence is checked before persisting: a persisted
-	// unresolved intent authorizes its own spawn but fences all new work.
+	childEnv, err := process.BuildEnv(a.parentEnv, cfg.InheritEnv, cfg.Env)
+	if err != nil {
+		return nil, err
+	}
+	resumeID := ""
+	if policy == "reuse" {
+		resumeID = snap.Sessions[key]
+	}
+	if resumeID != "" && collectReviewSessions(snap.Sessions)[resumeID] {
+		return &runImplOut{blocked: true, blockReason: "session_unverified: implementation resume uses a review session"}, nil
+	}
 	if err := w.CheckLaunchAllowed(); err != nil {
 		return nil, err
 	}
+	deadline := clampAgent(lim, a.clocks.remainingTask(lim), a.clocks.remainingRun(lim))
+	if deadline <= 0 {
+		return &runImplOut{blocked: true, blockReason: "limit_reached: active budget exhausted"}, nil
+	}
 	nxt := w.Snapshot()
+	seq := nxt.OpSeqHighWater + 1
 	nxt.Revision++
-	nxt.CurrentOperation = op
-	if nxt.Reservations.DeveloperAttempts == nil {
-		nxt.Reservations.DeveloperAttempts = map[string]int{}
-	}
-	if nxt.Reservations.LeadCorrections == nil {
-		nxt.Reservations.LeadCorrections = map[string]int{}
-	}
-	if nxt.Reservations.ReviewCycles == nil {
-		nxt.Reservations.ReviewCycles = map[string]int{}
-	}
-	if a.implementer == "developer" {
+	if role == state.RoleDeveloper {
+		nxt.CurrentOperation = state.PaidIntent(seq, state.OpDevelop, a.taskID, role, allowanceMs(deadline))
 		nxt.Reservations.DeveloperInvocations++
 		nxt.Reservations.DeveloperAttempts[a.taskID]++
 	} else {
+		nxt.CurrentOperation = state.PaidLeadIntent(seq, a.taskID, allowanceMs(deadline))
 		nxt.Reservations.ReviewerInvocations++
 		nxt.Reservations.LeadCorrections[a.taskID]++
 	}
+	nxt.CurrentOperation.TaskParent = knownParent
 	for i := range nxt.Tasks {
-		if nxt.Tasks[i].ID == a.taskID {
-			if a.implementer == "developer" {
-				nxt.Tasks[i].State = state.TaskImplementing
-			} else {
-				nxt.Tasks[i].State = state.TaskCorrecting
-				nxt.Tasks[i].Implementer = "lead"
-			}
+		if nxt.Tasks[i].ID == a.taskID && (a.implementer == "lead" || nxt.Reservations.DeveloperAttempts[a.taskID] > 1) {
+			nxt.Tasks[i].State = state.TaskCorrecting
 		}
 	}
+	a.clocks.applyActive(&nxt, a.taskID)
+	launchCtx, cancelLaunch := a.clocks.budgetContext(ctx, lim)
+	defer cancelLaunch()
 	if err := w.Save(nxt); err != nil {
 		return nil, err
 	}
-	// Paid subprocess: run the configured executable to prove sequential
-	// execution, deadline clamping and cleanup.
-	exePath := snap.Approval.DevPath
-	model := snap.Approval.Config.Developer.Model
-	envOverride := snap.Approval.Config.Developer.Env
-	inherit := snap.Approval.Config.Developer.InheritEnv
-	role := state.RoleDeveloper
-	if a.implementer == "lead" {
-		exePath = snap.Approval.RevPath
-		model = snap.Approval.Config.Reviewer.Model
-		envOverride = snap.Approval.Config.Reviewer.Env
-		inherit = snap.Approval.Config.Reviewer.InheritEnv
-		role = state.RoleReviewer
+
+	start := time.Now()
+	pres, runErr, startErr := runManaged(launchCtx, w, a.runner, process.Spec{
+		Path: exe, Args: cfg.Argv[1:], Dir: devPath, Env: childEnv, Timeout: deadline, MaxOutput: 1 << 20,
+	})
+	if startErr != nil {
+		return nil, startErr
 	}
-	// Re-validate worktree ownership before handoff.
-	devPath := ""
-	for _, t := range w.Snapshot().Tasks {
-		if t.ID == a.taskID {
-			devPath = t.WorkspacePath
+	duration := time.Since(start).Milliseconds()
+	failure, uncertain := processFailure(pres, runErr)
+	out := &runImplOut{record: InvocationRecord{
+		Seq: seq, Role: role, Phase: phase, Deadline: deadline, ResumeID: resumeID, Model: cfg.Model, DurationMs: duration,
+	}}
+	result := state.Result{
+		Version: state.SnapshotVersion, Seq: seq, RunID: w.RunID(), Kind: state.OpDevelop, TaskID: a.taskID,
+		TaskParent: knownParent, Phase: phase, Model: cfg.Model, DurationMs: duration,
+		PID: pres.Pid, PGID: pres.Pid, Cleanup: state.CleanupConfirmed, CleanupDetail: pres.CleanupDetail,
+	}
+	nxt = w.Snapshot()
+	if failure == "" && a.dev.next >= len(a.dev.Steps) {
+		failure = "fake implementer produced no payload"
+	}
+	if failure == "" {
+		step := a.dev.Steps[a.dev.next]
+		a.dev.next++
+		result.InputTokens, result.OutputTokens, result.CachedTokens = step.InputTokens, step.OutputTokens, step.CachedTokens
+		sessionID := fakeSession(step.Session, resumeID, phase, seq)
+		result.SessionID, out.record.SessionID = sessionID, sessionID
+		implSessions := collectImplSessions(nxt.Sessions)
+		reviewSessions := collectReviewSessions(nxt.Sessions)
+		switch {
+		case step.SimulateUncertain:
+			failure, uncertain = "simulated uncertain cleanup", true
+		case step.SimulateLaunchErr:
+			failure = "simulated launch failure"
+		case step.SimulateTimeout:
+			failure = "simulated agent timeout"
+		case !validSessionID(sessionID):
+			failure = "session_unverified: invalid implementation session"
+			result.SessionID = ""
+		case resumeID != "" && sessionID != resumeID:
+			failure = "session_unverified: returned session does not match resumed session"
+		case reviewSessions[sessionID] || (resumeID == "" && implSessions[sessionID]):
+			failure = "session_unverified: implementation session was already used"
+		default:
+			nxt.Sessions[key] = sessionID
+			recordImplSession(nxt.Sessions, sessionID)
+			raw := []byte(step.RawEnvelope)
+			if step.RawEnvelope == "" {
+				raw, _ = json.Marshal(map[string]any{
+					"version": 1, "task_id": a.taskID, "operation_id": FormatOpID(seq),
+					"outcome": nonEmptyOr(step.Outcome, "ready"), "summary": nonEmptyOr(step.Summary, "did work"),
+					"block_reason": step.BlockReason,
+				})
+			}
+			if step.Action != nil {
+				request := DeveloperRequest{
+					WorkDir: devPath, Task: copyTask(a.task), ResumeID: resumeID,
+					GateFailure: boundedText(a.lastGateFailure, 8<<10),
+				}
+				if HandoffComplete(a.lastHandoff) {
+					handoff := a.lastHandoff
+					request.Handoff = &handoff
+				}
+				if err := step.Action(request); err != nil {
+					failure = "implementation action failed: " + shortMsg(err)
+				}
+			}
+			if failure == "" {
+				outcome, summary, reason, err := ValidateDeveloperEnvelope(raw, a.taskID, FormatOpID(seq))
+				if err != nil {
+					failure = "invalid implementation payload: " + shortMsg(err)
+					result.OutputExcerpt = boundedExcerpt(raw)
+				} else {
+					result.Detail = summary
+					result.Passed = outcome == "ready"
+					out.blocked, out.blockReason = outcome == "blocked", reason
+				}
+			}
+		}
+		// Record every observed identity that could have participated, even
+		// when its protocol result or identity confirmation was rejected.
+		recordImplSession(nxt.Sessions, result.SessionID)
+	}
+	out.record.Input, out.record.Output, out.record.Cached = result.InputTokens, result.OutputTokens, result.CachedTokens
+	if pres.Started {
+		addUsage(&nxt, role, result.InputTokens, result.OutputTokens, result.CachedTokens)
+	}
+	if failure != "" {
+		result.Detail = failure
+		if result.OutputExcerpt == "" {
+			result.OutputExcerpt = boundedExcerpt(append(pres.Stdout, pres.Stderr...))
+		}
+		out.launchFailed, out.uncertain, out.diagnostics = !uncertain, uncertain, failure
+		if uncertain {
+			result.Cleanup, result.CleanupDetail = state.CleanupUncertain, failure
 		}
 	}
-	if devPath == "" {
-		return nil, fmt.Errorf("controller: workspace path is missing")
+	if err := finishProcess(w, nxt, result, a.clocks); err != nil {
+		return nil, err
 	}
-	// Validate the implementation checkout before each handoff: the
-	// worktree must still prove ownership and expected parent. Drift
-	// blocks the handoff without consuming a new attempt beyond the
-	// already-reserved one.
-	if _, _, err := store.PrepareDev(ctx, a.taskID, a.parentEnv); err != nil {
-		detail := "workspace drift: " + shortMsg(err)
-		res := state.Result{Version: state.SnapshotVersion, Seq: seq, RunID: w.RunID(), Kind: state.OpDevelop, TaskID: a.taskID, Passed: false, DurationMs: 0, TaskParent: knownParent, Detail: detail, Cleanup: state.CleanupConfirmed, CleanupDetail: "process group empty", Phase: phaseFor(a.implementer), Model: model}
-		// The paid intent is already reserved; record the drift as a
-		// launch failure so correction policy applies.
-		if serr := w.StoreResult(res); serr != nil {
-			return nil, serr
-		}
-		nxt2 := w.Snapshot()
-		nxt2.Revision++
-		nxt2.CurrentOperation.State = state.OpCompleted
-		nxt2.CurrentOperation.Cleanup = state.CleanupConfirmed
-		nxt2.ResultRefs = append(append([]uint64{}, nxt2.ResultRefs...), seq)
-		if a.clocks != nil {
-			a.clocks.applyActive(&nxt2, a.taskID)
-		}
-		if serr := w.Save(nxt2); serr != nil {
-			return nil, serr
-		}
-		nxt3 := w.Snapshot()
-		nxt3.Revision++
-		nxt3.CurrentOperation = nil
-		if serr := w.Save(nxt3); serr != nil {
-			return nil, serr
-		}
-		// Consume a fake step to keep the harness aligned, recording no handoff.
-		if a.dev.next < len(a.dev.Steps) {
-			a.dev.next++
-		}
-		rec := InvocationRecord{Seq: seq, Role: role, Phase: phaseFor(a.implementer), Deadline: deadline, Model: model}
-		return &runImplOut{record: rec, launchFailed: true, diagnostics: detail}, nil
+	if !result.Passed {
+		return out, nil
 	}
-	childEnv, err := process.BuildEnv(a.parentEnv, inherit, envOverride)
+	out.record.Passed = true
+	if ctx.Err() != nil {
+		return out, nil
+	}
+	// The paid turn is settled. Seal under a separate unpaid Git intent.
+	attempt := fmt.Sprintf("a%d", seq)
+	gitSeq, err := runGitIntent(w, a.taskID, knownParent, "", attempt, a.clocks)
 	if err != nil {
 		return nil, err
-	}
-	start := time.Now()
-	spec := process.Spec{Path: exePath, Args: []string{}, Dir: devPath, Env: childEnv, Timeout: deadline, MaxOutput: 1 << 20}
-	pres, runErr := runner.Run(ctx, spec)
-	duration := time.Since(start)
-	durationMs := duration.Milliseconds()
-	if durationMs < 0 {
-		durationMs = 0
-	}
-	// Real evidence is retained for classification before fake payloads.
-	// Scripted harness step.
-	if a.dev.next >= len(a.dev.Steps) {
-		return nil, fmt.Errorf("controller: fake developer has no step for turn %d", a.dev.next+1)
-	}
-	step := a.dev.Steps[a.dev.next]
-	a.dev.next++
-	// Durably deliver the correction context to the fresh invocation with
-	// approved task context. The fake harness records delivery so tests can
-	// prove the complete six-field handoff and gate diagnostics reached the
-	// next turn. For gate failures the exact command and bounded
-	// diagnostics are included via lastGateFailure.
-	if a.dev != nil {
-		a.dev.ReceivedHandoffs = append(a.dev.ReceivedHandoffs, a.lastHandoff)
-		a.dev.ReceivedHasHandoff = append(a.dev.ReceivedHasHandoff, a.hasHandoff)
-		a.dev.ReceivedGateFailures = append(a.dev.ReceivedGateFailures, a.lastGateFailure)
-	}
-	sessionID := step.Session
-	if sessionID == "" {
-		if resumeID != "" {
-			sessionID = resumeID
-		} else if a.implementer == "developer" {
-			sessionID = fmt.Sprintf("sess-dev-%d", seq)
-		} else {
-			sessionID = fmt.Sprintf("sess-lead-%d", seq)
-		}
-	}
-	// Classify real launch, exit, cancellation, timeout and cleanup
-	// evidence before acting on fake payloads. A nonzero exit, surviving
-	// group or uncertain cleanup must never let a scripted payload seal a
-	// candidate.
-	if runErr != nil {
-		detail := "launch failed: " + runErr.Error()
-		if len(detail) > 512 {
-			detail = detail[:512]
-		}
-		res := state.Result{Version: state.SnapshotVersion, Seq: seq, RunID: w.RunID(), Kind: state.OpDevelop, TaskID: a.taskID, Passed: false, DurationMs: durationMs, TaskParent: op.TaskParent, Detail: detail, Cleanup: state.CleanupConfirmed, CleanupDetail: "process group empty", Phase: phaseFor(a.implementer), Model: model, InputTokens: step.InputTokens, OutputTokens: step.OutputTokens, CachedTokens: step.CachedTokens}
-		if err := w.StoreResult(res); err != nil {
-			return nil, err
-		}
-		nxt2 := w.Snapshot()
-		nxt2.Revision++
-		nxt2.CurrentOperation.State = state.OpCompleted
-		nxt2.CurrentOperation.Cleanup = state.CleanupConfirmed
-		nxt2.CurrentOperation.SessionID = sessionID
-		if pres.Started {
-			nxt2.CurrentOperation.PID = pres.Pid
-			nxt2.CurrentOperation.PGID = pres.Pid
-		}
-		nxt2.ResultRefs = append(append([]uint64{}, nxt2.ResultRefs...), seq)
-		if a.clocks != nil {
-			a.clocks.applyActive(&nxt2, a.taskID)
-		} else {
-			if a.clocks != nil {
-				a.clocks.applyActive(&nxt2, a.taskID)
-			} else {
-				nxt2.RunActiveMs += durationMs
-				for i := range nxt2.Tasks {
-					if nxt2.Tasks[i].ID == a.taskID {
-						nxt2.Tasks[i].ActiveMs += durationMs
-					}
-				}
-			}
-		}
-		addUsage(&nxt2, role, step.InputTokens, step.OutputTokens, step.CachedTokens)
-		if err := w.Save(nxt2); err != nil {
-			return nil, err
-		}
-		nxt3 := w.Snapshot()
-		nxt3.Revision++
-		nxt3.CurrentOperation = nil
-		if err := w.Save(nxt3); err != nil {
-			return nil, err
-		}
-		rec := InvocationRecord{Seq: seq, Role: role, Phase: phaseFor(a.implementer), Deadline: deadline, SessionID: sessionID, ResumeID: resumeID, Model: model, DurationMs: durationMs, Input: copyTokens(step.InputTokens), Output: copyTokens(step.OutputTokens), Cached: copyTokens(step.CachedTokens)}
-		return &runImplOut{record: rec, launchFailed: true, diagnostics: detail, unknownTokens: step.InputTokens == nil || step.OutputTokens == nil}, nil
-	}
-	if !pres.Started {
-		detail := "launch failed: not started"
-		if pres.LaunchError != "" {
-			detail += ": " + pres.LaunchError
-		}
-		if len(detail) > 512 {
-			detail = detail[:512]
-		}
-		res := state.Result{Version: state.SnapshotVersion, Seq: seq, RunID: w.RunID(), Kind: state.OpDevelop, TaskID: a.taskID, Passed: false, DurationMs: durationMs, TaskParent: op.TaskParent, Detail: detail, Cleanup: state.CleanupConfirmed, CleanupDetail: "process group empty", Phase: phaseFor(a.implementer), Model: model, InputTokens: step.InputTokens, OutputTokens: step.OutputTokens, CachedTokens: step.CachedTokens}
-		if err := w.StoreResult(res); err != nil {
-			return nil, err
-		}
-		nxt2 := w.Snapshot()
-		nxt2.Revision++
-		nxt2.CurrentOperation.State = state.OpCompleted
-		nxt2.CurrentOperation.Cleanup = state.CleanupConfirmed
-		nxt2.CurrentOperation.SessionID = sessionID
-		nxt2.ResultRefs = append(append([]uint64{}, nxt2.ResultRefs...), seq)
-		if a.clocks != nil {
-			a.clocks.applyActive(&nxt2, a.taskID)
-		} else {
-			if a.clocks != nil {
-				a.clocks.applyActive(&nxt2, a.taskID)
-			} else {
-				nxt2.RunActiveMs += durationMs
-				for i := range nxt2.Tasks {
-					if nxt2.Tasks[i].ID == a.taskID {
-						nxt2.Tasks[i].ActiveMs += durationMs
-					}
-				}
-			}
-		}
-		addUsage(&nxt2, role, step.InputTokens, step.OutputTokens, step.CachedTokens)
-		if err := w.Save(nxt2); err != nil {
-			return nil, err
-		}
-		nxt3 := w.Snapshot()
-		nxt3.Revision++
-		nxt3.CurrentOperation = nil
-		if err := w.Save(nxt3); err != nil {
-			return nil, err
-		}
-		rec := InvocationRecord{Seq: seq, Role: role, Phase: phaseFor(a.implementer), Deadline: deadline, SessionID: sessionID, ResumeID: resumeID, Model: model, DurationMs: durationMs, Input: copyTokens(step.InputTokens), Output: copyTokens(step.OutputTokens), Cached: copyTokens(step.CachedTokens)}
-		return &runImplOut{record: rec, launchFailed: true, diagnostics: detail, unknownTokens: step.InputTokens == nil || step.OutputTokens == nil}, nil
-	}
-	if pres.Cleanup != process.CleanupConfirmed {
-		cleanupU := state.CleanupUncertain
-		cleanupDetailU := pres.CleanupDetail
-		if cleanupDetailU == "" {
-			cleanupDetailU = "process group has survivors"
-		}
-		res := state.Result{Version: state.SnapshotVersion, Seq: seq, RunID: w.RunID(), Kind: state.OpDevelop, TaskID: a.taskID, Passed: false, DurationMs: durationMs, TaskParent: op.TaskParent, Detail: "uncertain execution: " + cleanupDetailU, Cleanup: cleanupU, CleanupDetail: cleanupDetailU, Phase: phaseFor(a.implementer), Model: model, InputTokens: step.InputTokens, OutputTokens: step.OutputTokens, CachedTokens: step.CachedTokens}
-		if err := w.StoreResult(res); err != nil {
-			return nil, err
-		}
-		nxt2 := w.Snapshot()
-		nxt2.Revision++
-		nxt2.CurrentOperation.State = state.OpCompleted
-		nxt2.CurrentOperation.Cleanup = cleanupU
-		nxt2.CurrentOperation.CleanupDetail = cleanupDetailU
-		nxt2.CurrentOperation.SessionID = sessionID
-		nxt2.CurrentOperation.PID = pres.Pid
-		nxt2.CurrentOperation.PGID = pres.Pid
-		nxt2.ResultRefs = append(append([]uint64{}, nxt2.ResultRefs...), seq)
-		nxt2.RunActiveIncomplete = true
-		for i := range nxt2.Tasks {
-			if nxt2.Tasks[i].ID == a.taskID {
-				nxt2.Tasks[i].ActiveIncomplete = true
-			}
-		}
-		if a.clocks != nil {
-			a.clocks.applyActive(&nxt2, a.taskID)
-		} else {
-			if a.clocks != nil {
-				a.clocks.applyActive(&nxt2, a.taskID)
-			} else {
-				nxt2.RunActiveMs += durationMs
-				for i := range nxt2.Tasks {
-					if nxt2.Tasks[i].ID == a.taskID {
-						nxt2.Tasks[i].ActiveMs += durationMs
-					}
-				}
-			}
-		}
-		if allowMs > durationMs {
-			nxt2.UncertainBudgetMs += allowMs - durationMs
-		}
-		addUsage(&nxt2, role, step.InputTokens, step.OutputTokens, step.CachedTokens)
-		if nxt2.Sessions == nil {
-			nxt2.Sessions = map[string]string{}
-		}
-		nxt2.Sessions[sessKey] = sessionID
-		recordImplSession(nxt2.Sessions, sessionID)
-		if err := w.Save(nxt2); err != nil {
-			return nil, err
-		}
-		rec := InvocationRecord{Seq: seq, Role: role, Phase: phaseFor(a.implementer), Deadline: deadline, SessionID: sessionID, ResumeID: resumeID, Model: model, DurationMs: durationMs, Input: copyTokens(step.InputTokens), Output: copyTokens(step.OutputTokens), Cached: copyTokens(step.CachedTokens)}
-		return &runImplOut{record: rec, uncertain: true, unknownTokens: step.InputTokens == nil || step.OutputTokens == nil}, nil
-	}
-	if pres.TimedOut || pres.Cancelled {
-		detail := "implementation timed out"
-		res := state.Result{Version: state.SnapshotVersion, Seq: seq, RunID: w.RunID(), Kind: state.OpDevelop, TaskID: a.taskID, Passed: false, DurationMs: durationMs, TaskParent: op.TaskParent, Detail: detail, Cleanup: state.CleanupConfirmed, CleanupDetail: "process group empty", Phase: phaseFor(a.implementer), Model: model, InputTokens: step.InputTokens, OutputTokens: step.OutputTokens, CachedTokens: step.CachedTokens}
-		if err := w.StoreResult(res); err != nil {
-			return nil, err
-		}
-		nxt2 := w.Snapshot()
-		nxt2.Revision++
-		nxt2.CurrentOperation.State = state.OpCompleted
-		nxt2.CurrentOperation.Cleanup = state.CleanupConfirmed
-		nxt2.CurrentOperation.SessionID = sessionID
-		nxt2.CurrentOperation.PID = pres.Pid
-		nxt2.CurrentOperation.PGID = pres.Pid
-		nxt2.ResultRefs = append(append([]uint64{}, nxt2.ResultRefs...), seq)
-		if a.clocks != nil {
-			a.clocks.applyActive(&nxt2, a.taskID)
-		} else {
-			if a.clocks != nil {
-				a.clocks.applyActive(&nxt2, a.taskID)
-			} else {
-				nxt2.RunActiveMs += durationMs
-				for i := range nxt2.Tasks {
-					if nxt2.Tasks[i].ID == a.taskID {
-						nxt2.Tasks[i].ActiveMs += durationMs
-					}
-				}
-			}
-		}
-		addUsage(&nxt2, role, step.InputTokens, step.OutputTokens, step.CachedTokens)
-		if err := w.Save(nxt2); err != nil {
-			return nil, err
-		}
-		nxt3 := w.Snapshot()
-		nxt3.Revision++
-		nxt3.CurrentOperation = nil
-		if err := w.Save(nxt3); err != nil {
-			return nil, err
-		}
-		rec := InvocationRecord{Seq: seq, Role: role, Phase: phaseFor(a.implementer), Deadline: deadline, SessionID: sessionID, ResumeID: resumeID, Model: model, DurationMs: durationMs, Input: copyTokens(step.InputTokens), Output: copyTokens(step.OutputTokens), Cached: copyTokens(step.CachedTokens)}
-		return &runImplOut{record: rec, launchFailed: true, diagnostics: detail, unknownTokens: step.InputTokens == nil || step.OutputTokens == nil}, nil
-	}
-	if pres.ExitCode != 0 || pres.Signaled {
-		detail := fmt.Sprintf("implementation process exit %d", pres.ExitCode)
-		if pres.Signaled {
-			detail += " signal " + pres.Signal
-		}
-		if len(detail) > 512 {
-			detail = detail[:512]
-		}
-		res := state.Result{Version: state.SnapshotVersion, Seq: seq, RunID: w.RunID(), Kind: state.OpDevelop, TaskID: a.taskID, Passed: false, DurationMs: durationMs, TaskParent: op.TaskParent, Detail: detail, Cleanup: state.CleanupConfirmed, CleanupDetail: "process group empty", Phase: phaseFor(a.implementer), Model: model, InputTokens: step.InputTokens, OutputTokens: step.OutputTokens, CachedTokens: step.CachedTokens}
-		if err := w.StoreResult(res); err != nil {
-			return nil, err
-		}
-		nxt2 := w.Snapshot()
-		nxt2.Revision++
-		nxt2.CurrentOperation.State = state.OpCompleted
-		nxt2.CurrentOperation.Cleanup = state.CleanupConfirmed
-		nxt2.CurrentOperation.SessionID = sessionID
-		nxt2.CurrentOperation.PID = pres.Pid
-		nxt2.CurrentOperation.PGID = pres.Pid
-		nxt2.ResultRefs = append(append([]uint64{}, nxt2.ResultRefs...), seq)
-		if a.clocks != nil {
-			a.clocks.applyActive(&nxt2, a.taskID)
-		} else {
-			if a.clocks != nil {
-				a.clocks.applyActive(&nxt2, a.taskID)
-			} else {
-				nxt2.RunActiveMs += durationMs
-				for i := range nxt2.Tasks {
-					if nxt2.Tasks[i].ID == a.taskID {
-						nxt2.Tasks[i].ActiveMs += durationMs
-					}
-				}
-			}
-		}
-		addUsage(&nxt2, role, step.InputTokens, step.OutputTokens, step.CachedTokens)
-		if nxt2.Sessions == nil {
-			nxt2.Sessions = map[string]string{}
-		}
-		nxt2.Sessions[sessKey] = sessionID
-		recordImplSession(nxt2.Sessions, sessionID)
-		if err := w.Save(nxt2); err != nil {
-			return nil, err
-		}
-		nxt3 := w.Snapshot()
-		nxt3.Revision++
-		nxt3.CurrentOperation = nil
-		if err := w.Save(nxt3); err != nil {
-			return nil, err
-		}
-		rec := InvocationRecord{Seq: seq, Role: role, Phase: phaseFor(a.implementer), Deadline: deadline, SessionID: sessionID, ResumeID: resumeID, Model: model, DurationMs: durationMs, Input: copyTokens(step.InputTokens), Output: copyTokens(step.OutputTokens), Cached: copyTokens(step.CachedTokens)}
-		return &runImplOut{record: rec, launchFailed: true, diagnostics: detail, unknownTokens: step.InputTokens == nil || step.OutputTokens == nil}, nil
-	}
-	// Native identity check on resume.
-	if resumeID != "" && sessionID != resumeID {
-		// Conflicting IDs invalidate the result: record a malformed
-		// outcome that consumes the reserved attempt and routes to the
-		// correction policy.
-		detail := "session_unverified: returned session does not match resumed session"
-		res := state.Result{Version: state.SnapshotVersion, Seq: seq, RunID: w.RunID(), Kind: state.OpDevelop, TaskID: a.taskID, Passed: false, DurationMs: durationMs, TaskParent: op.TaskParent, Detail: detail, Cleanup: state.CleanupConfirmed, CleanupDetail: "process group empty", Phase: phaseFor(a.implementer), Model: model, InputTokens: step.InputTokens, OutputTokens: step.OutputTokens, CachedTokens: step.CachedTokens}
-		if step.InputTokens == nil || step.OutputTokens == nil {
-			// Missing measurements recorded explicitly via nil.
-		}
-		if err := w.StoreResult(res); err != nil {
-			return nil, err
-		}
-		nxt2 := w.Snapshot()
-		nxt2.Revision++
-		nxt2.CurrentOperation.State = state.OpCompleted
-		nxt2.CurrentOperation.Cleanup = state.CleanupConfirmed
-		nxt2.CurrentOperation.CleanupDetail = "process group empty"
-		nxt2.CurrentOperation.SessionID = sessionID
-		nxt2.ResultRefs = append(append([]uint64{}, nxt2.ResultRefs...), seq)
-		if a.clocks != nil {
-			a.clocks.applyActive(&nxt2, a.taskID)
-		} else {
-			nxt2.RunActiveMs += durationMs
-			for i := range nxt2.Tasks {
-				if nxt2.Tasks[i].ID == a.taskID {
-					nxt2.Tasks[i].ActiveMs += durationMs
-				}
-			}
-		}
-		addUsage(&nxt2, role, step.InputTokens, step.OutputTokens, step.CachedTokens)
-		if err := w.Save(nxt2); err != nil {
-			return nil, err
-		}
-		rec := InvocationRecord{Seq: seq, Role: role, Phase: phaseFor(a.implementer), Deadline: deadline, SessionID: sessionID, ResumeID: resumeID, Model: model, DurationMs: durationMs, Input: copyTokens(step.InputTokens), Output: copyTokens(step.OutputTokens), Cached: copyTokens(step.CachedTokens)}
-		return &runImplOut{record: rec, launchFailed: true, diagnostics: detail, unknownTokens: step.InputTokens == nil || step.OutputTokens == nil}, nil
-	}
-	// Implementation and review sessions must stay separate: a fresh
-	// implementation session must not equal any stored review session,
-	// including historical ones. Enforce the approved resume policy: fresh
-	// requires a never-seen session, reuse requires resuming.
-	snapSess := w.Snapshot().Sessions
-	revSeen := collectReviewSessions(snapSess)
-	for _, k := range []string{revSessionKey(a.taskID), indepSessionKey(a.taskID)} {
-		if v, ok := snapSess[k]; ok && v != "" {
-			revSeen[v] = true
-		}
-	}
-	if revSeen[sessionID] {
-		detail := "session_unverified: implementation session collides with review session"
-		res := state.Result{Version: state.SnapshotVersion, Seq: seq, RunID: w.RunID(), Kind: state.OpDevelop, TaskID: a.taskID, Passed: false, DurationMs: durationMs, TaskParent: op.TaskParent, Detail: detail, Cleanup: state.CleanupConfirmed, CleanupDetail: "process group empty", Phase: phaseFor(a.implementer), Model: model}
-		if err := w.StoreResult(res); err != nil {
-			return nil, err
-		}
-		nxt2 := w.Snapshot()
-		nxt2.Revision++
-		nxt2.CurrentOperation.State = state.OpCompleted
-		nxt2.CurrentOperation.Cleanup = state.CleanupConfirmed
-		nxt2.CurrentOperation.SessionID = sessionID
-		nxt2.ResultRefs = append(append([]uint64{}, nxt2.ResultRefs...), seq)
-		if err := w.Save(nxt2); err != nil {
-			return nil, err
-		}
-		rec := InvocationRecord{Seq: seq, Role: role, Phase: phaseFor(a.implementer), Deadline: deadline, SessionID: sessionID, ResumeID: resumeID, Model: model, DurationMs: durationMs}
-		return &runImplOut{record: rec, launchFailed: true, diagnostics: detail}, nil
-	}
-	// Enforce fresh implementation policy: a fresh turn must not reuse any
-	// prior implementation session.
-	if resumeID == "" {
-		implSeen := collectImplSessions(snapSess)
-		for _, k := range []string{devSessionKey(a.taskID), leadSessionKey(a.taskID)} {
-			if v, ok := snapSess[k]; ok && v != "" {
-				implSeen[v] = true
-			}
-		}
-		policy := sessCfg.Developer
-		if a.implementer == "lead" {
-			policy = sessCfg.LeadImplementation
-		}
-		if policy == "" {
-			policy = "fresh"
-		}
-		if policy == "fresh" && implSeen[sessionID] {
-			detail := "session_unverified: implementation policy requires a fresh session"
-			res := state.Result{Version: state.SnapshotVersion, Seq: seq, RunID: w.RunID(), Kind: state.OpDevelop, TaskID: a.taskID, Passed: false, DurationMs: durationMs, TaskParent: op.TaskParent, Detail: detail, Cleanup: state.CleanupConfirmed, CleanupDetail: "process group empty", Phase: phaseFor(a.implementer), Model: model}
-			if err := w.StoreResult(res); err != nil {
-				return nil, err
-			}
-			nxt2 := w.Snapshot()
-			nxt2.Revision++
-			nxt2.CurrentOperation.State = state.OpCompleted
-			nxt2.CurrentOperation.Cleanup = state.CleanupConfirmed
-			nxt2.CurrentOperation.SessionID = sessionID
-			nxt2.ResultRefs = append(append([]uint64{}, nxt2.ResultRefs...), seq)
-			if err := w.Save(nxt2); err != nil {
-				return nil, err
-			}
-			rec := InvocationRecord{Seq: seq, Role: role, Phase: phaseFor(a.implementer), Deadline: deadline, SessionID: sessionID, ResumeID: resumeID, Model: model, DurationMs: durationMs}
-			return &runImplOut{record: rec, launchFailed: true, diagnostics: detail}, nil
-		}
-	}
-	// Fault injection overrides on top of a real sequential execution.
-	cleanup := state.CleanupConfirmed
-	cleanupDetail := "process group empty"
-	passed := true
-	if step.SimulateLaunchErr {
-		detail := "simulated launch failure"
-		res := state.Result{Version: state.SnapshotVersion, Seq: seq, RunID: w.RunID(), Kind: state.OpDevelop, TaskID: a.taskID, Passed: false, DurationMs: durationMs, TaskParent: op.TaskParent, Detail: detail, Cleanup: cleanup, CleanupDetail: cleanupDetail, Phase: phaseFor(a.implementer), Model: model, InputTokens: step.InputTokens, OutputTokens: step.OutputTokens, CachedTokens: step.CachedTokens}
-		if err := w.StoreResult(res); err != nil {
-			return nil, err
-		}
-		nxt2 := w.Snapshot()
-		nxt2.Revision++
-		nxt2.CurrentOperation.State = state.OpCompleted
-		nxt2.CurrentOperation.Cleanup = cleanup
-		nxt2.CurrentOperation.CleanupDetail = cleanupDetail
-		nxt2.CurrentOperation.SessionID = sessionID
-		nxt2.ResultRefs = append(append([]uint64{}, nxt2.ResultRefs...), seq)
-		if a.clocks != nil {
-			a.clocks.applyActive(&nxt2, a.taskID)
-		} else {
-			nxt2.RunActiveMs += durationMs
-			for i := range nxt2.Tasks {
-				if nxt2.Tasks[i].ID == a.taskID {
-					nxt2.Tasks[i].ActiveMs += durationMs
-				}
-			}
-		}
-		addUsage(&nxt2, role, step.InputTokens, step.OutputTokens, step.CachedTokens)
-		if err := w.Save(nxt2); err != nil {
-			return nil, err
-		}
-		rec := InvocationRecord{Seq: seq, Role: role, Phase: phaseFor(a.implementer), Deadline: deadline, SessionID: sessionID, ResumeID: resumeID, Model: model, DurationMs: durationMs, Input: copyTokens(step.InputTokens), Output: copyTokens(step.OutputTokens), Cached: copyTokens(step.CachedTokens)}
-		return &runImplOut{record: rec, launchFailed: true, diagnostics: detail, unknownTokens: step.InputTokens == nil || step.OutputTokens == nil}, nil
-	}
-	if step.SimulateTimeout {
-		detail := "simulated agent timeout"
-		res := state.Result{Version: state.SnapshotVersion, Seq: seq, RunID: w.RunID(), Kind: state.OpDevelop, TaskID: a.taskID, Passed: false, DurationMs: durationMs, TaskParent: op.TaskParent, Detail: detail, Cleanup: cleanup, CleanupDetail: cleanupDetail, Phase: phaseFor(a.implementer), Model: model, InputTokens: step.InputTokens, OutputTokens: step.OutputTokens, CachedTokens: step.CachedTokens}
-		if err := w.StoreResult(res); err != nil {
-			return nil, err
-		}
-		nxt2 := w.Snapshot()
-		nxt2.Revision++
-		nxt2.CurrentOperation.State = state.OpCompleted
-		nxt2.CurrentOperation.Cleanup = cleanup
-		nxt2.CurrentOperation.CleanupDetail = cleanupDetail
-		nxt2.CurrentOperation.SessionID = sessionID
-		nxt2.ResultRefs = append(append([]uint64{}, nxt2.ResultRefs...), seq)
-		if a.clocks != nil {
-			a.clocks.applyActive(&nxt2, a.taskID)
-		} else {
-			nxt2.RunActiveMs += durationMs
-			for i := range nxt2.Tasks {
-				if nxt2.Tasks[i].ID == a.taskID {
-					nxt2.Tasks[i].ActiveMs += durationMs
-				}
-			}
-		}
-		addUsage(&nxt2, role, step.InputTokens, step.OutputTokens, step.CachedTokens)
-		if err := w.Save(nxt2); err != nil {
-			return nil, err
-		}
-		rec := InvocationRecord{Seq: seq, Role: role, Phase: phaseFor(a.implementer), Deadline: deadline, SessionID: sessionID, ResumeID: resumeID, Model: model, DurationMs: durationMs, Input: copyTokens(step.InputTokens), Output: copyTokens(step.OutputTokens), Cached: copyTokens(step.CachedTokens)}
-		_ = passed
-		return &runImplOut{record: rec, launchFailed: true, diagnostics: detail, unknownTokens: step.InputTokens == nil || step.OutputTokens == nil}, nil
-	}
-	if step.SimulateUncertain {
-		cleanup = state.CleanupUncertain
-		cleanupDetail = "simulated uncertain cleanup"
-		res := state.Result{Version: state.SnapshotVersion, Seq: seq, RunID: w.RunID(), Kind: state.OpDevelop, TaskID: a.taskID, Passed: false, DurationMs: durationMs, TaskParent: op.TaskParent, Detail: "uncertain execution", Cleanup: cleanup, CleanupDetail: cleanupDetail, Phase: phaseFor(a.implementer), Model: model, InputTokens: step.InputTokens, OutputTokens: step.OutputTokens, CachedTokens: step.CachedTokens}
-		if err := w.StoreResult(res); err != nil {
-			return nil, err
-		}
-		nxt2 := w.Snapshot()
-		nxt2.Revision++
-		nxt2.CurrentOperation.State = state.OpCompleted
-		nxt2.CurrentOperation.Cleanup = cleanup
-		nxt2.CurrentOperation.CleanupDetail = cleanupDetail
-		nxt2.CurrentOperation.SessionID = sessionID
-		nxt2.ResultRefs = append(append([]uint64{}, nxt2.ResultRefs...), seq)
-		nxt2.RunActiveMs += durationMs
-		for i := range nxt2.Tasks {
-			if nxt2.Tasks[i].ID == a.taskID {
-				nxt2.Tasks[i].ActiveMs += durationMs
-				nxt2.Tasks[i].ActiveIncomplete = true
-			}
-		}
-		nxt2.RunActiveIncomplete = true
-		// Conservatively debit the unused allowance.
-		if allowMs > durationMs {
-			nxt2.UncertainBudgetMs += allowMs - durationMs
-		}
-		addUsage(&nxt2, role, step.InputTokens, step.OutputTokens, step.CachedTokens)
-		if err := w.Save(nxt2); err != nil {
-			return nil, err
-		}
-		rec := InvocationRecord{Seq: seq, Role: role, Phase: phaseFor(a.implementer), Deadline: deadline, SessionID: sessionID, ResumeID: resumeID, Model: model, DurationMs: durationMs, Input: copyTokens(step.InputTokens), Output: copyTokens(step.OutputTokens), Cached: copyTokens(step.CachedTokens)}
-		return &runImplOut{record: rec, uncertain: true, unknownTokens: step.InputTokens == nil || step.OutputTokens == nil}, nil
-	}
-	// Apply worktree action after confirmed agent exit, before sealing.
-	if step.Action != nil {
-		if err := step.Action(devPath); err != nil {
-			return nil, fmt.Errorf("controller: fake developer action: %w", err)
-		}
-	}
-	// Build envelope.
-	var raw []byte
-	if step.RawEnvelope != "" {
-		raw = []byte(step.RawEnvelope)
-	} else {
-		outcome := step.Outcome
-		if outcome == "" {
-			outcome = "ready"
-		}
-		env := map[string]any{
-			"version": 1, "task_id": a.taskID, "operation_id": FormatOpID(seq),
-			"outcome": outcome, "summary": nonEmptyOr(step.Summary, "did work"),
-			"block_reason": step.BlockReason,
-		}
-		// Ensure block_reason key exists even when empty.
-		_ = env
-		b, _ := json.Marshal(env)
-		raw = b
-	}
-	outcome, summary, blockReason, verr := ValidateDeveloperEnvelope(raw, a.taskID, FormatOpID(seq))
-	detail := ""
-	if verr != nil {
-		detail = "invalid implementation payload: " + verr.Error()
-		if len(detail) > 512 {
-			detail = detail[:512]
-		}
-		res := state.Result{Version: state.SnapshotVersion, Seq: seq, RunID: w.RunID(), Kind: state.OpDevelop, TaskID: a.taskID, Passed: false, DurationMs: durationMs, TaskParent: op.TaskParent, Detail: detail, OutputExcerpt: boundedExcerpt(raw), Cleanup: cleanup, CleanupDetail: cleanupDetail, Phase: phaseFor(a.implementer), Model: model, InputTokens: step.InputTokens, OutputTokens: step.OutputTokens, CachedTokens: step.CachedTokens}
-		if err := w.StoreResult(res); err != nil {
-			return nil, err
-		}
-		nxt2 := w.Snapshot()
-		nxt2.Revision++
-		nxt2.CurrentOperation.State = state.OpCompleted
-		nxt2.CurrentOperation.Cleanup = cleanup
-		nxt2.CurrentOperation.CleanupDetail = cleanupDetail
-		nxt2.CurrentOperation.SessionID = sessionID
-		nxt2.ResultRefs = append(append([]uint64{}, nxt2.ResultRefs...), seq)
-		if a.clocks != nil {
-			a.clocks.applyActive(&nxt2, a.taskID)
-		} else {
-			nxt2.RunActiveMs += durationMs
-			for i := range nxt2.Tasks {
-				if nxt2.Tasks[i].ID == a.taskID {
-					nxt2.Tasks[i].ActiveMs += durationMs
-				}
-			}
-		}
-		addUsage(&nxt2, role, step.InputTokens, step.OutputTokens, step.CachedTokens)
-		if sessKey != "" {
-			if nxt2.Sessions == nil {
-				nxt2.Sessions = map[string]string{}
-			}
-			nxt2.Sessions[sessKey] = sessionID
-			recordImplSession(nxt2.Sessions, sessionID)
-		}
-		if err := w.Save(nxt2); err != nil {
-			return nil, err
-		}
-		rec := InvocationRecord{Seq: seq, Role: role, Phase: phaseFor(a.implementer), Deadline: deadline, SessionID: sessionID, ResumeID: resumeID, Model: model, DurationMs: durationMs, Input: copyTokens(step.InputTokens), Output: copyTokens(step.OutputTokens), Cached: copyTokens(step.CachedTokens)}
-		// Invalid payload under an established protocol follows the
-		// correction policy with compact diagnostics.
-		return &runImplOut{record: rec, launchFailed: true, diagnostics: detail, unknownTokens: step.InputTokens == nil || step.OutputTokens == nil}, nil
-	}
-	if outcome == "blocked" {
-		res := state.Result{Version: state.SnapshotVersion, Seq: seq, RunID: w.RunID(), Kind: state.OpDevelop, TaskID: a.taskID, Passed: false, DurationMs: durationMs, TaskParent: op.TaskParent, Detail: summary + ": " + blockReason, Cleanup: cleanup, CleanupDetail: cleanupDetail, Phase: phaseFor(a.implementer), Model: model, InputTokens: step.InputTokens, OutputTokens: step.OutputTokens, CachedTokens: step.CachedTokens}
-		if err := w.StoreResult(res); err != nil {
-			return nil, err
-		}
-		nxt2 := w.Snapshot()
-		nxt2.Revision++
-		nxt2.CurrentOperation.State = state.OpCompleted
-		nxt2.CurrentOperation.Cleanup = cleanup
-		nxt2.CurrentOperation.CleanupDetail = cleanupDetail
-		nxt2.CurrentOperation.SessionID = sessionID
-		nxt2.ResultRefs = append(append([]uint64{}, nxt2.ResultRefs...), seq)
-		if a.clocks != nil {
-			a.clocks.applyActive(&nxt2, a.taskID)
-		} else {
-			nxt2.RunActiveMs += durationMs
-			for i := range nxt2.Tasks {
-				if nxt2.Tasks[i].ID == a.taskID {
-					nxt2.Tasks[i].ActiveMs += durationMs
-				}
-			}
-		}
-		addUsage(&nxt2, role, step.InputTokens, step.OutputTokens, step.CachedTokens)
-		if nxt2.Sessions == nil {
-			nxt2.Sessions = map[string]string{}
-		}
-		nxt2.Sessions[sessKey] = sessionID
-		recordImplSession(nxt2.Sessions, sessionID)
-		if err := w.Save(nxt2); err != nil {
-			return nil, err
-		}
-		rec := InvocationRecord{Seq: seq, Role: role, Phase: phaseFor(a.implementer), Deadline: deadline, SessionID: sessionID, ResumeID: resumeID, Model: model, DurationMs: durationMs, Input: copyTokens(step.InputTokens), Output: copyTokens(step.OutputTokens), Cached: copyTokens(step.CachedTokens)}
-		return &runImplOut{record: rec, blocked: true, blockReason: blockReason, unknownTokens: step.InputTokens == nil || step.OutputTokens == nil}, nil
-	}
-	// Ready: complete the paid implementation turn before sealing, then seal
-	// under a separate durable Git intent. The paid intent covers agent
-	// execution; the Git intent covers candidate creation. Both persist
-	// before side effects and propagate durability failures.
-	_ = summary
-	attempt := fmt.Sprintf("a%d", seq)
-	subject := a.task.CommitMessage
-	// Complete the paid develop/lead turn first (agent exit already proven
-	// with confirmed cleanup, exit 0, no timeout). No candidate yet.
-	devRes := state.Result{Version: state.SnapshotVersion, Seq: seq, RunID: w.RunID(), Kind: state.OpDevelop, TaskID: a.taskID, Passed: true, DurationMs: durationMs, Detail: summary, Cleanup: cleanup, CleanupDetail: cleanupDetail, TaskParent: knownParent, Phase: phaseFor(a.implementer), Model: model, InputTokens: step.InputTokens, OutputTokens: step.OutputTokens, CachedTokens: step.CachedTokens}
-	if err := w.StoreResult(devRes); err != nil {
-		return nil, err
-	}
-	nxtDev := w.Snapshot()
-	nxtDev.Revision++
-	nxtDev.CurrentOperation.State = state.OpCompleted
-	nxtDev.CurrentOperation.Cleanup = cleanup
-	nxtDev.CurrentOperation.CleanupDetail = cleanupDetail
-	nxtDev.CurrentOperation.SessionID = sessionID
-	if pres.Started {
-		nxtDev.CurrentOperation.PID = pres.Pid
-		nxtDev.CurrentOperation.PGID = pres.Pid
-	}
-	nxtDev.ResultRefs = append(append([]uint64{}, nxtDev.ResultRefs...), seq)
-	if a.clocks != nil {
-		a.clocks.applyActive(&nxtDev, a.taskID)
-	} else {
-		nxtDev.RunActiveMs += durationMs
-		for i := range nxtDev.Tasks {
-			if nxtDev.Tasks[i].ID == a.taskID {
-				nxtDev.Tasks[i].ActiveMs += durationMs
-			}
-		}
-	}
-	addUsage(&nxtDev, role, step.InputTokens, step.OutputTokens, step.CachedTokens)
-	if nxtDev.Sessions == nil {
-		nxtDev.Sessions = map[string]string{}
-	}
-	nxtDev.Sessions[sessKey] = sessionID
-	recordImplSession(nxtDev.Sessions, sessionID)
-	if err := w.Save(nxtDev); err != nil {
-		return nil, err
-	}
-	if err := clearCompletedOp(w); err != nil {
-		return nil, err
-	}
-	// Separate durable Git intent for sealing.
-	if err := verifyExeIdentity(snap.Approval.GitPath, snap.Approval.GitSHA256); err != nil {
-		detail := "executable drift: git executable identity mismatch"
-		rec := InvocationRecord{Seq: seq, Role: role, Phase: phaseFor(a.implementer), Deadline: deadline, SessionID: sessionID, ResumeID: resumeID, Model: model, DurationMs: durationMs, Input: copyTokens(step.InputTokens), Output: copyTokens(step.OutputTokens), Cached: copyTokens(step.CachedTokens), Passed: true}
-		return &runImplOut{record: rec, launchFailed: true, diagnostics: detail, unknownTokens: step.InputTokens == nil || step.OutputTokens == nil}, nil
-	}
-	gitSeq, gerr := runGitIntent(w, a.taskID, knownParent, "", a.clocks)
-	if gerr != nil {
-		return nil, gerr
 	}
 	gitStart := time.Now()
-	cand, _, err := store.Seal(ctx, a.taskID, attempt, subject, a.parentEnv)
-	gitDurMs := time.Since(gitStart).Milliseconds()
-	if gitDurMs < 0 {
-		gitDurMs = 0
+	sealCtx, cancelSeal, git := a.clocks.gitContext(ctx, w, lim)
+	candidate, _, err := a.store.Seal(sealCtx, a.taskID, attempt, a.task.CommitMessage, a.parentEnv)
+	cancelSeal()
+	if git.err != nil {
+		return nil, git.err
 	}
+	detail := "sealed"
 	if err != nil {
-		detail := "seal failed: " + err.Error()
-		if len(detail) > 512 {
-			detail = detail[:512]
-		}
-		cleanupG := state.CleanupConfirmed
-		cleanupDetailG := "process group empty"
-		uncertainGit := strings.Contains(err.Error(), "uncertain")
-		if uncertainGit {
-			cleanupG = state.CleanupUncertain
-			cleanupDetailG = err.Error()
-			if len(cleanupDetailG) > 512 {
-				cleanupDetailG = cleanupDetailG[:512]
-			}
-		}
-		resG := state.Result{Version: state.SnapshotVersion, Seq: gitSeq, RunID: w.RunID(), Kind: state.OpGit, TaskID: a.taskID, Passed: false, DurationMs: gitDurMs, TaskParent: knownParent, Detail: detail, Cleanup: cleanupG, CleanupDetail: cleanupDetailG, Phase: "git"}
-		if serr := w.StoreResult(resG); serr != nil {
-			return nil, serr
-		}
-		nxtG := w.Snapshot()
-		nxtG.Revision++
-		nxtG.CurrentOperation.State = state.OpCompleted
-		nxtG.CurrentOperation.Cleanup = cleanupG
-		nxtG.CurrentOperation.CleanupDetail = cleanupDetailG
-		nxtG.ResultRefs = append(append([]uint64{}, nxtG.ResultRefs...), gitSeq)
-		if a.clocks != nil {
-			a.clocks.applyActive(&nxtG, a.taskID)
-		}
-		if uncertainGit {
-			nxtG.RunActiveIncomplete = true
-			for i := range nxtG.Tasks {
-				if nxtG.Tasks[i].ID == a.taskID {
-					nxtG.Tasks[i].ActiveIncomplete = true
-				}
-			}
-		}
-		if serr := w.Save(nxtG); serr != nil {
-			return nil, serr
-		}
-		if uncertainGit {
-			rec := InvocationRecord{Seq: seq, Role: role, Phase: phaseFor(a.implementer), Deadline: deadline, SessionID: sessionID, ResumeID: resumeID, Model: model, DurationMs: durationMs, Input: copyTokens(step.InputTokens), Output: copyTokens(step.OutputTokens), Cached: copyTokens(step.CachedTokens)}
-			return &runImplOut{record: rec, uncertain: true, unknownTokens: step.InputTokens == nil || step.OutputTokens == nil}, nil
-		}
-		if err := clearCompletedOp(w); err != nil {
-			return nil, err
-		}
-		rec := InvocationRecord{Seq: seq, Role: role, Phase: phaseFor(a.implementer), Deadline: deadline, SessionID: sessionID, ResumeID: resumeID, Model: model, DurationMs: durationMs, Input: copyTokens(step.InputTokens), Output: copyTokens(step.OutputTokens), Cached: copyTokens(step.CachedTokens)}
-		return &runImplOut{record: rec, launchFailed: true, diagnostics: detail, unknownTokens: step.InputTokens == nil || step.OutputTokens == nil}, nil
-	}
-	tp := knownParent
-	resG2 := state.Result{Version: state.SnapshotVersion, Seq: gitSeq, RunID: w.RunID(), Kind: state.OpGit, TaskID: a.taskID, Passed: true, DurationMs: gitDurMs, Detail: "sealed", Cleanup: state.CleanupConfirmed, CleanupDetail: "process group empty", TaskParent: knownParent, Candidate: cand, Phase: "git"}
-	if serr := w.StoreResult(resG2); serr != nil {
-		return nil, serr
-	}
-	nxtG2 := w.Snapshot()
-	nxtG2.Revision++
-	nxtG2.CurrentOperation.State = state.OpCompleted
-	nxtG2.CurrentOperation.Cleanup = state.CleanupConfirmed
-	nxtG2.CurrentOperation.CleanupDetail = "process group empty"
-	nxtG2.ResultRefs = append(append([]uint64{}, nxtG2.ResultRefs...), gitSeq)
-	for i := range nxtG2.Tasks {
-		if nxtG2.Tasks[i].ID == a.taskID {
-			nxtG2.Tasks[i].Candidate = cand
-			nxtG2.Tasks[i].TaskParent = tp
+		detail = "seal failed: " + shortMsg(err)
+		out.launchFailed, out.diagnostics = true, detail
+		if a.store.ExecutionUncertain() {
+			out.launchFailed, out.uncertain = false, true
 		}
 	}
-	if a.clocks != nil {
-		a.clocks.applyActive(&nxtG2, a.taskID)
-	}
-	if serr := w.Save(nxtG2); serr != nil {
-		return nil, serr
-	}
-	if err := clearCompletedOp(w); err != nil {
+	if err := completeGitIntent(w, gitSeq, a.taskID, knownParent, candidate, detail, time.Since(gitStart).Milliseconds(), err == nil, a.clocks); err != nil {
 		return nil, err
 	}
-	rec2 := InvocationRecord{Seq: seq, Role: role, Phase: phaseFor(a.implementer), Deadline: deadline, SessionID: sessionID, ResumeID: resumeID, Model: model, DurationMs: durationMs, Input: copyTokens(step.InputTokens), Output: copyTokens(step.OutputTokens), Cached: copyTokens(step.CachedTokens), Passed: true}
-	return &runImplOut{record: rec2, candidate: cand, taskParent: tp, attempt: attempt, unknownTokens: step.InputTokens == nil || step.OutputTokens == nil}, nil
+	out.candidate, out.taskParent, out.attempt = candidate, knownParent, attempt
+	return out, nil
 }
 
 func phaseFor(implementer string) string {
@@ -1746,10 +775,32 @@ func nonEmptyOr(s, def string) string {
 }
 
 func boundedExcerpt(b []byte) string {
-	if len(b) > 512 {
-		return string(b[:512])
+	return boundedText(string(b), 512)
+}
+
+func boundedText(s string, limit int) string {
+	s = strings.ReplaceAll(strings.ToValidUTF8(s, "�"), "\x00", "�")
+	if len(s) <= limit {
+		return s
 	}
-	return string(b)
+	for !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	return s[:limit]
+}
+
+func validSessionID(id string) bool {
+	return len(id) <= 256 && utf8.ValidString(id) && strings.TrimSpace(id) != "" && !strings.ContainsRune(id, 0)
+}
+
+func fakeSession(explicit, resumeID, phase string, seq uint64) string {
+	if explicit != "" {
+		return explicit
+	}
+	if resumeID != "" {
+		return resumeID
+	}
+	return fmt.Sprintf("sess-%s-%d", phase, seq)
 }
 
 func addUsage(snap *state.Snapshot, role string, in, out, cached *int64) {
@@ -1758,14 +809,16 @@ func addUsage(snap *state.Snapshot, role string, in, out, cached *int64) {
 	}
 	u := snap.Usage[role]
 	u.Invocations++
-	if in != nil {
-		u.InputTokens += *in
-	}
-	if out != nil {
-		u.OutputTokens += *out
-	}
-	if cached != nil {
-		u.CachedTokens += *cached
-	}
+	u.Incomplete = u.Incomplete || in == nil || out == nil
+	u.InputTokens = sumObservation(u.InputTokens, in)
+	u.OutputTokens = sumObservation(u.OutputTokens, out)
+	u.CachedTokens = sumObservation(u.CachedTokens, cached)
 	snap.Usage[role] = u
+}
+
+func sumObservation(total int64, observation *int64) int64 {
+	if observation == nil || *observation < 0 {
+		return total
+	}
+	return total + min(math.MaxInt64-total, *observation)
 }

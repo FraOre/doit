@@ -15,6 +15,7 @@
 package workspace
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -90,6 +91,10 @@ type PublishResult struct {
 // ErrPublicationUncertain means commit was sent to the transaction and its
 // outcome requires reconciliation before another publication attempt.
 var ErrPublicationUncertain = errors.New("workspace: publication outcome uncertain")
+
+// ErrApprovedTipChanged indicates that the run's approved parent no longer
+// matches its private ref.
+var ErrApprovedTipChanged = errors.New("workspace: approved tip changed")
 
 // InitStore creates a private bare repository under the caller-supplied run
 // directory, fetches the exact validated base commit into BaseRef and
@@ -278,6 +283,92 @@ func (s *Store) DevPath(taskID string) string {
 	return filepath.Join(s.TaskDir(taskID), "dev")
 }
 
+// ExecutionUncertain reports whether a Git subprocess left its group unsettled.
+func (s *Store) ExecutionUncertain() bool { return s.runner.Fenced() }
+
+// CheckDev revalidates the existing developer checkout without creating it.
+func (s *Store) CheckDev(ctx context.Context, taskID, parent string, parentEnv []string) error {
+	if err := checkSlug(taskID); err != nil {
+		return err
+	}
+	if err := s.CheckApprovedTip(parent); err != nil {
+		return err
+	}
+	devPath := s.DevPath(taskID)
+	if err := s.checkWorktreeHead(ctx, devPath, parent, parentEnv); err != nil {
+		return err
+	}
+	if _, err := s.inspectDevIndex(ctx, devPath, parentEnv); err != nil {
+		return err
+	}
+	return s.checkDevUntracked(ctx, devPath, parentEnv)
+}
+
+func (s *Store) inspectDevIndex(ctx context.Context, devPath string, parentEnv []string) ([]byte, error) {
+	// The real developer index is read-only evidence: staged gitlinks,
+	// private paths and index flags that would hide content fail the
+	// handoff before anything is snapshotted.
+	if err := s.checkIndexFlags(ctx, devPath, parentEnv); err != nil {
+		return nil, err
+	}
+	var devStage []byte
+	if out, err := s.git(ctx, devPath, parentEnv, nil, "ls-files", "--stage", "-z"); err != nil {
+		return nil, fmt.Errorf("workspace: cannot inspect developer index: %v", err)
+	} else {
+		devStage = out
+		for _, rec := range splitNUL(devStage) {
+			mode, relPath, err := parseStageEntry(rec)
+			if err != nil {
+				return nil, fmt.Errorf("workspace: cannot parse developer index: %v", err)
+			}
+			if mode == "160000" {
+				return nil, fmt.Errorf("workspace: gitlinks are not supported: %q", relPath)
+			}
+			if forbiddenCandidatePath(relPath) {
+				return nil, fmt.Errorf("workspace: private path is not supported: %q", relPath)
+			}
+		}
+	}
+	return devStage, nil
+}
+
+func (s *Store) checkDevUntracked(ctx context.Context, devPath string, parentEnv []string) error {
+	// Untracked paths (including ignored ones) must not hide private
+	// runtime or credential files that `git add` would otherwise skip, nor
+	// new nested repositories that `git add` cannot represent safely. An
+	// inconclusive scan fails closed.
+	untracked, err := s.git(ctx, devPath, parentEnv, nil, "ls-files", "--others", "-z")
+	if err != nil {
+		return fmt.Errorf("workspace: cannot list untracked paths: %v", err)
+	}
+	checkedDirs := map[string]bool{}
+	for _, raw := range splitNUL(untracked) {
+		name := strings.TrimSuffix(string(raw), "/")
+		if forbiddenCandidatePath(name) {
+			return fmt.Errorf("workspace: private path is not supported: %q", name)
+		}
+		top := name
+		if i := strings.Index(top, "/"); i >= 0 {
+			top = top[:i]
+		}
+		if checkedDirs[top] {
+			continue
+		}
+		checkedDirs[top] = true
+		full := filepath.Join(devPath, top)
+		if fi, err := os.Lstat(full); err == nil && fi.IsDir() {
+			found, complete := hasNestedGit(full)
+			if !complete {
+				return fmt.Errorf("workspace: cannot verify untracked content in %q", top)
+			}
+			if found {
+				return fmt.Errorf("workspace: gitlinks are not supported: %q", top)
+			}
+		}
+	}
+	return nil
+}
+
 // ReviewPath returns the stable review checkout path for a task.
 func (s *Store) ReviewPath(taskID string) string {
 	return filepath.Join(s.TaskDir(taskID), "review")
@@ -299,6 +390,53 @@ func (s *Store) ApprovedTip(ctx context.Context, parentEnv []string) (string, er
 		return "", fmt.Errorf("workspace: approved ref is not an object ID")
 	}
 	return tip, nil
+}
+
+// CheckApprovedTip verifies the direct approved ref in the owned files-format
+// store, including when a budget has expired and Git cannot be spawned.
+func (s *Store) CheckApprovedTip(expected string) error {
+	if err := s.checkStoreIdentity(); err != nil {
+		return err
+	}
+	path := filepath.Join(s.storePath, filepath.FromSlash(ApprovedRef))
+	if err := s.preflightDestination(filepath.Dir(path)); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(path + ".lock"); !os.IsNotExist(err) {
+		return fmt.Errorf("%w: approved ref lock is present or unreadable", ErrApprovedTipChanged)
+	}
+	found, err := checkLooseRef(s.storePath, ApprovedRef, expected)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrApprovedTipChanged, err)
+	}
+	if found {
+		return nil
+	}
+	packed := filepath.Join(s.storePath, "packed-refs")
+	info, err := os.Lstat(packed)
+	if err != nil || !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: approved ref is missing or unreadable", ErrApprovedTipChanged)
+	}
+	file, err := os.Open(packed)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrApprovedTipChanged, err)
+	}
+	defer file.Close()
+	scan := bufio.NewScanner(file)
+	for scan.Scan() {
+		oid, ref, ok := strings.Cut(scan.Text(), " ")
+		if !ok || ref != ApprovedRef {
+			continue
+		}
+		if found || oid != expected {
+			return fmt.Errorf("%w: packed approved ref differs from the expected tip", ErrApprovedTipChanged)
+		}
+		found = true
+	}
+	if scan.Err() != nil || !found {
+		return fmt.Errorf("%w: packed approved ref is missing or unreadable", ErrApprovedTipChanged)
+	}
+	return nil
 }
 
 // PrepareDev creates a detached developer worktree from the current approved
@@ -373,29 +511,9 @@ func (s *Store) Seal(ctx context.Context, taskID, attempt, subject string, paren
 	if err := s.checkWorktreeHead(ctx, devPath, parent, parentEnv); err != nil {
 		return "", false, err
 	}
-	// The real developer index is read-only evidence: staged gitlinks,
-	// private paths and index flags that would hide content fail the
-	// handoff before anything is snapshotted.
-	if err := s.checkIndexFlags(ctx, devPath, parentEnv); err != nil {
+	devStage, err := s.inspectDevIndex(ctx, devPath, parentEnv)
+	if err != nil {
 		return "", false, err
-	}
-	var devStage []byte
-	if out, err := s.git(ctx, devPath, parentEnv, nil, "ls-files", "--stage", "-z"); err != nil {
-		return "", false, fmt.Errorf("workspace: cannot inspect developer index: %v", err)
-	} else {
-		devStage = out
-		for _, rec := range splitNUL(devStage) {
-			mode, relPath, err := parseStageEntry(rec)
-			if err != nil {
-				return "", false, fmt.Errorf("workspace: cannot parse developer index: %v", err)
-			}
-			if mode == "160000" {
-				return "", false, fmt.Errorf("workspace: gitlinks are not supported: %q", relPath)
-			}
-			if forbiddenCandidatePath(relPath) {
-				return "", false, fmt.Errorf("workspace: private path is not supported: %q", relPath)
-			}
-		}
 	}
 	taskDir := s.TaskDir(taskID)
 	tmp, err := os.CreateTemp(taskDir, ".tmp-index-*")
@@ -445,38 +563,8 @@ func (s *Store) Seal(ctx context.Context, taskID, attempt, subject string, paren
 			}
 		}
 	}
-	// Untracked paths (including ignored ones) must not hide private
-	// runtime or credential files that `git add` would otherwise skip, nor
-	// new nested repositories that `git add` cannot represent safely. An
-	// inconclusive scan fails closed.
-	untracked, err := s.git(ctx, devPath, parentEnv, nil, "ls-files", "--others", "-z")
-	if err != nil {
-		return "", false, fmt.Errorf("workspace: cannot list untracked paths: %v", err)
-	}
-	checkedDirs := map[string]bool{}
-	for _, raw := range splitNUL(untracked) {
-		name := strings.TrimSuffix(string(raw), "/")
-		if forbiddenCandidatePath(name) {
-			return "", false, fmt.Errorf("workspace: private path is not supported: %q", name)
-		}
-		top := name
-		if i := strings.Index(top, "/"); i >= 0 {
-			top = top[:i]
-		}
-		if checkedDirs[top] {
-			continue
-		}
-		checkedDirs[top] = true
-		full := filepath.Join(devPath, top)
-		if fi, err := os.Lstat(full); err == nil && fi.IsDir() {
-			found, complete := hasNestedGit(full)
-			if !complete {
-				return "", false, fmt.Errorf("workspace: cannot verify untracked content in %q", top)
-			}
-			if found {
-				return "", false, fmt.Errorf("workspace: gitlinks are not supported: %q", top)
-			}
-		}
+	if err := s.checkDevUntracked(ctx, devPath, parentEnv); err != nil {
+		return "", false, err
 	}
 	treeOut, err := s.git(ctx, s.storePath, parentEnv, extra, "write-tree")
 	if err != nil {
@@ -986,7 +1074,7 @@ func (s *Store) runTxn(ctx context.Context, parentEnv []string, script []string,
 		"-c", "core.hooksPath=/dev/null",
 		"-c", "commit.gpgsign=false",
 	}
-	res, runErr := s.runner.Run(ctx, process.Spec{
+	res, runErr := runGitProcess(ctx, s.runner, "git update-ref", process.Spec{
 		Path:      s.gitExe,
 		Args:      append(globalFlags, "update-ref", "--stdin"),
 		Dir:       s.storePath,
@@ -1078,31 +1166,36 @@ func (s *Store) checkPublicationRefDirectories(attemptRef string) error {
 // expected direct OID. A missing loose ref is a packed direct ref, which
 // Git verified against the required nonzero OID during preparation.
 func inspectPreparedRef(storePath, ref, expected string) error {
+	_, err := checkLooseRef(storePath, ref, expected)
+	return err
+}
+
+func checkLooseRef(storePath, ref, expected string) (bool, error) {
 	path := filepath.Join(storePath, filepath.FromSlash(ref))
 	fi, err := os.Lstat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil
+			return false, nil
 		}
-		return fmt.Errorf("workspace: cannot inspect ref %s: %v", ref, err)
+		return false, fmt.Errorf("workspace: cannot inspect ref %s: %v", ref, err)
 	}
 	if fi.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("workspace: ref %s is symbolic", ref)
+		return false, fmt.Errorf("workspace: ref %s is symbolic", ref)
 	}
 	if !fi.Mode().IsRegular() {
-		return fmt.Errorf("workspace: ref %s is not a regular file", ref)
+		return false, fmt.Errorf("workspace: ref %s is not a regular file", ref)
 	}
 	if fi.Size() > 4096 {
-		return fmt.Errorf("workspace: ref %s has unexpected content", ref)
+		return false, fmt.Errorf("workspace: ref %s has unexpected content", ref)
 	}
 	content, err := os.ReadFile(path)
 	if err != nil {
-		return fmt.Errorf("workspace: cannot inspect ref %s: %v", ref, err)
+		return false, fmt.Errorf("workspace: cannot inspect ref %s: %v", ref, err)
 	}
 	if string(content) != expected+"\n" {
-		return fmt.Errorf("workspace: ref %s changed during publication", ref)
+		return false, fmt.Errorf("workspace: ref %s differs from the expected tip", ref)
 	}
-	return nil
+	return true, nil
 }
 
 // checkWorktreeHead validates proven ownership, detached state, expected
@@ -1852,7 +1945,7 @@ func runGit(runner *process.Runner, maxOut int64, gitExe string, ctx context.Con
 	if maxOut <= 0 {
 		maxOut = defaultMaxOutput
 	}
-	res, runErr := runner.Run(ctx, process.Spec{
+	res, runErr := runGitProcess(ctx, runner, name, process.Spec{
 		Path:      gitExe,
 		Args:      full,
 		Dir:       dir,
