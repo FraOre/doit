@@ -49,7 +49,7 @@ doit manages their execution lifecycle.
 - Local-first execution.
 - Persistent native agent sessions.
 - Configurable agents and models.
-- Sequential agent execution.
+- Sequential execution by default, with approved bounded concurrency.
 - Bounded development and review cycles.
 - Automated verification.
 - Cost-aware execution.

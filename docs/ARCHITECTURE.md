@@ -1,5 +1,8 @@
 # Architecture
 
+Multi-task scheduling and concurrency follow
+[ADR 0004](adr/0004-bounded-dag-scheduling-and-integration.md).
+
 ## 1. Overview
 
 doit is a deterministic workflow engine implemented in Go.
@@ -125,12 +128,31 @@ A task is eligible when all its dependencies are approved.
 
 The scheduler must not use AI inference.
 
-The MVP uses sequential task execution.
+The MVP uses a bounded scheduler. `limits.concurrent_developers` defaults to
+1, which makes the workflow fully sequential. Higher approved values allow
+independent developer work to overlap, while the technical-lead slot remains
+single and shared by review and lead implementation. A passing candidate may
+be reviewed while a developer works on another independent task. Mandatory
+verification and Git integration use one ordered lane; that lane is reserved
+from acceptance through publication and any required correction/reverification
+cycle. Ordering and resource grants are deterministic.
+Grant the lane in stable approved DAG order among ready candidates, with no
+overtaking of an earlier candidate already waiting for it.
 
 Tasks blocked by unresolved dependencies must not be executed.
 
 Independent tasks may proceed after another task becomes blocked,
 provided workspace isolation can be guaranteed.
+
+Select eligible tasks in stable approved DAG order. Workspace candidates are
+sealed against their remembered approved parent. Before integration, rebase
+the sealed change onto the newest approved tip with a clean three-way
+integration and a new anchor. Verify and review the exact integrated candidate
+before compare-and-swap publication. Serialize orchestrator-owned workspace
+Git operations, including worktree setup and cleanup, sealing, integration,
+and approved-ref updates. Conflicts block that task and its
+dependents while preserving its work. A shared integrity or cleanup fault
+holds the whole run.
 
 ### 4.5 Orchestrator
 
@@ -206,11 +228,11 @@ Use Go's standard subprocess primitives for execution, cancellation, waiting
 and bounded I/O. Use additional platform-specific process group handling
 where required to account for child processes safely.
 
-Only one coding agent may be active at a time in the MVP.
-
-The next agent must not start until the previous agent has
-finished and its managed process lifecycle has been resolved.
-Uncertain cleanup holds the workflow and prevents further agent execution.
+The MVP defaults to fully sequential execution. With bounded multi-task
+scheduling enabled, one lead operation may overlap an independent developer
+operation. The same task's developer and lead never overlap, and each role's
+process must exit and clean up before its next operation. Uncertain cleanup
+holds the workflow and prevents further agent execution.
 
 Unrelated user processes must never be terminated.
 
@@ -488,9 +510,11 @@ The controller uses explicit execution limits.
 - Individual subprocess deadlines.
 - Available usage budget.
 
-Durable active time excludes intentional pauses, including provider quota
-pauses. Individual subprocess deadlines remain in force while a pause
-request is pending. Report active and elapsed time separately.
+Durable run active time counts overlapping work once and excludes intentional
+pauses, including provider quota pauses. Task active time counts task work but
+not time waiting for shared resources. Individual subprocess deadlines remain
+in force while a pause request is pending. Report active and elapsed time
+separately.
 
 All correction attempts must count toward their applicable
 limits.

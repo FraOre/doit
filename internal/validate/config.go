@@ -29,8 +29,12 @@ type VerificationConfig struct {
 	Env        map[string]string
 }
 
+// MaxConcurrentDevelopers bounds simultaneously owned developer processes.
+const MaxConcurrentDevelopers = 64
+
 // Limits is the validated execution budget configuration.
 type Limits struct {
+	ConcurrentDevelopers     int `json:",omitempty"`
 	DevelopmentAttempts      int
 	TechnicalLeadCorrections int
 	ReviewCycles             int
@@ -66,6 +70,7 @@ type Config struct {
 
 func defaultLimits() Limits {
 	return Limits{
+		ConcurrentDevelopers:     1,
 		DevelopmentAttempts:      3,
 		TechnicalLeadCorrections: 2,
 		ReviewCycles:             2,
@@ -414,12 +419,22 @@ func parseLimits(raw json.RawMessage, lim *Limits) error {
 		"development_attempts": true, "technical_lead_corrections": true, "review_cycles": true, "agent_timeout": true,
 		"verification_timeout": true, "task_timeout": true, "run_timeout": true,
 		"developer_invocations": true, "reviewer_invocations": true,
-		"developer_tokens": true, "reviewer_tokens": true,
+		"developer_tokens": true, "reviewer_tokens": true, "concurrent_developers": true,
 	}
 	for k := range fields {
 		if !allowed[k] {
 			return fail(path+"."+k, "unknown field")
 		}
+	}
+	if r, ok := fields["concurrent_developers"]; ok {
+		n, err := expectInt(r, path+".concurrent_developers")
+		if err != nil {
+			return err
+		}
+		if n < 1 || n > MaxConcurrentDevelopers {
+			return fail(path+".concurrent_developers", fmt.Sprintf("must be 1-%d", MaxConcurrentDevelopers))
+		}
+		lim.ConcurrentDevelopers = int(n)
 	}
 	if r, ok := fields["development_attempts"]; ok {
 		n, err := expectInt(r, path+".development_attempts")

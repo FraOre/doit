@@ -39,8 +39,9 @@ Models and reasoning levels must be configurable.
 Inside a doit run, developer calls start fresh by default and technical
 lead reviews reuse a task-local session. Keep session policy configurable.
 
-Expensive agents must not remain active while another agent
-is executing a task.
+Developer execution is sequential by default. Approved concurrent runs
+may overlap independent developer work with one technical lead turn.
+Review and lead implementation share the same execution slot.
 
 ## Development Rules
 
@@ -101,8 +102,9 @@ mandatory quality gates. See [ADR 0002](docs/adr/0002-bounded-review-cycles.md).
 
 Inside a doit run, developers run the minimum targeted tests and
 independent reviewers may run targeted diagnostics. The controller runs
-all mandatory gates after agent exit and confirmed cleanup. A reviewer
-requesting changes supplies a self-contained correction handoff.
+all mandatory gates after agent exit and confirmed cleanup. MVP-07
+drains paid agent work before running these gates. A reviewer requesting
+changes supplies a self-contained correction handoff.
 
 When a task cannot be completed within its configured limits,
 preserve its state, report the blocker, and allow independent

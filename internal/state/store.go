@@ -35,6 +35,7 @@ type Writer struct {
 	snapUncertain bool
 	resUncertain  bool
 	confirmed     map[uint64]bool
+	ownedAfter    uint64
 }
 
 // RunID returns the writer's run ID.
@@ -45,6 +46,33 @@ func (w *Writer) RunID() string {
 // Snapshot returns an isolated copy of the writer's cached snapshot.
 func (w *Writer) Snapshot() Snapshot {
 	return cloneSnapshot(w.snap)
+}
+
+// CheckEvidenceCapacity reports whether the current snapshot can retain the
+// requested additional durable evidence without exceeding package limits.
+func (w *Writer) CheckEvidenceCapacity(additionalResults, additionalGates, additionalReviews, additionalSessions int) error {
+	if w.lock == nil {
+		return fmt.Errorf("state: writer is closed")
+	}
+	for _, n := range []int{additionalResults, additionalGates, additionalReviews, additionalSessions} {
+		if n < 0 {
+			return fmt.Errorf("state: additional evidence counts must not be negative")
+		}
+	}
+	s := w.snap
+	if additionalResults > maxRefs-len(s.ResultRefs) {
+		return fmt.Errorf("state: result evidence capacity exhausted")
+	}
+	if additionalGates > maxHistory-len(s.GateHistory) {
+		return fmt.Errorf("state: gate evidence capacity exhausted")
+	}
+	if additionalReviews > maxHistory-len(s.ReviewHistory) {
+		return fmt.Errorf("state: review evidence capacity exhausted")
+	}
+	if additionalSessions > maxMapEntries-len(s.Sessions) {
+		return fmt.Errorf("state: session evidence capacity exhausted")
+	}
+	return nil
 }
 
 func cloneSnapshot(s Snapshot) Snapshot {
@@ -382,6 +410,7 @@ func Acquire(root, runID string) (*Writer, error) {
 		w.confirmed[seq] = true
 	}
 	w.snap = snap
+	w.ownedAfter = snap.OpSeqHighWater
 	return w, nil
 }
 
@@ -514,9 +543,9 @@ func (w *Writer) ReconcileOperation(seq uint64, detail string) error {
 	if err := checkText(detail, "reconciliation detail", maxCleanupDetail); err != nil {
 		return err
 	}
-	op := w.snap.CurrentOperation
-	if op == nil || op.Seq != seq {
-		return fmt.Errorf("state: operation %d is not the current operation", seq)
+	op := w.snap.operation(seq)
+	if op == nil {
+		return fmt.Errorf("state: operation %d is not outstanding", seq)
 	}
 	if op.State != OpCompleted || op.Cleanup != CleanupUncertain {
 		return fmt.Errorf("state: operation %d has no uncertain cleanup to reconcile", seq)
@@ -537,12 +566,12 @@ func (w *Writer) ReconcileOperation(seq uint64, detail string) error {
 	next := cloneSnapshot(w.snap)
 	next.Revision++
 	next.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	next.CurrentOperation.Cleanup = CleanupConfirmed
-	next.CurrentOperation.CleanupDetail = detail
+	next.operation(seq).Cleanup = CleanupConfirmed
+	next.operation(seq).CleanupDetail = detail
 	if err := validateSnapshot(next); err != nil {
 		return err
 	}
-	if err := checkReservationAdvance(w.snap.Reservations, next.Reservations, op, next.CurrentOperation); err != nil {
+	if err := checkReservationAdvance(w.snap.Reservations, next.Reservations, op, next.operation(seq)); err != nil {
 		return err
 	}
 	data, err := json.Marshal(next)
@@ -648,6 +677,75 @@ func checkSeqAdvance(prevHW uint64, prevOp, nextOp *Operation, submittedHW uint6
 	return prevHW, nil
 }
 
+func addedOperation(prev, next Snapshot) *Operation {
+	for _, op := range next.allOperations() {
+		if op != nil && prev.operation(op.Seq) == nil {
+			return op
+		}
+	}
+	return nil
+}
+
+func checkAllOperationTransitions(root, runID string, prev, next Snapshot) error {
+	if added := addedOperation(prev, next); added != nil {
+		// One allocation per save keeps sequence allocation and its matching
+		// reservation indivisible and easy to recover.
+		for _, op := range next.allOperations() {
+			if op != nil && prev.operation(op.Seq) == nil && op.Seq != added.Seq {
+				return fmt.Errorf("state: only one operation may be added per save")
+			}
+		}
+	}
+	for _, old := range prev.allOperations() {
+		if old == nil {
+			continue
+		}
+		fresh := next.operation(old.Seq)
+		if err := checkOperationAdvance(root, runID, old, fresh, next.ResultRefs); err != nil {
+			return err
+		}
+		if fresh != nil {
+			if err := checkSameOperationBinding(old, fresh); err != nil {
+				return err
+			}
+		}
+	}
+	for _, op := range next.allOperations() {
+		if op != nil && prev.operation(op.Seq) == nil && op.State != OpIntended {
+			return fmt.Errorf("state: new operation %d must begin as intended", op.Seq)
+		}
+	}
+	// Retained background operations must stay sorted. CurrentOperation may
+	// coexist as the foreground slot and is not included in that ordering.
+	return nil
+}
+
+func checkApprovedTipAdvance(root, runID string, prev, next Snapshot) error {
+	op := prev.CurrentOperation
+	if op == nil || op.Kind != OpPublish || op.Candidate == "" || op.Candidate != next.ApprovedTip {
+		return fmt.Errorf("state: approved_tip may advance only with its outgoing publish operation and bound candidate")
+	}
+	if !next.ReferencesResult(op.Seq) {
+		return fmt.Errorf("state: approved_tip advance requires the publish result reference")
+	}
+	res, err := LoadResult(root, runID, op.Seq)
+	if err != nil {
+		return fmt.Errorf("state: approved_tip advance lacks its publish result: %w", err)
+	}
+	if err := operationMatchesResult(op, res); err != nil {
+		return err
+	}
+	if !res.Passed || res.Candidate != next.ApprovedTip {
+		return fmt.Errorf("state: approved_tip advance requires a successful publish of the bound candidate")
+	}
+	for _, task := range next.Tasks {
+		if task.ID == op.TaskID && task.State == TaskApproved && task.Candidate == next.ApprovedTip {
+			return nil
+		}
+	}
+	return fmt.Errorf("state: approved_tip advance requires its task to be approved at the published candidate")
+}
+
 // uint64PtrEqual compares optional operation references with nil counting
 // as absent on both sides.
 func uint64PtrEqual(a, b *uint64) bool {
@@ -687,6 +785,12 @@ func checkSameOperationBinding(prevOp, nextOp *Operation) error {
 	}
 	if nextOp.Attempt != prevOp.Attempt {
 		return fmt.Errorf("state: operation %d must retain its attempt", nextOp.Seq)
+	}
+	if nextOp.RunActiveAtIntentMs != prevOp.RunActiveAtIntentMs || nextOp.TaskActiveAtIntentMs != prevOp.TaskActiveAtIntentMs {
+		return fmt.Errorf("state: operation %d must retain its active-time intent baseline", nextOp.Seq)
+	}
+	if prevOp.InFlightAllowanceMs != 0 && nextOp.InFlightAllowanceMs != prevOp.InFlightAllowanceMs {
+		return fmt.Errorf("state: operation %d must retain its in-flight allowance", nextOp.Seq)
 	}
 	if (prevOp.PID != 0 && nextOp.PID != prevOp.PID) || (prevOp.PGID != 0 && nextOp.PGID != prevOp.PGID) {
 		return fmt.Errorf("state: operation %d must retain its started process identity", nextOp.Seq)
@@ -905,15 +1009,19 @@ func operationMatchesResult(op *Operation, res Result) error {
 // never clears it (see HasUnresolvedExecution). Cleanup preservation is
 // enforced separately when an operation first completes.
 func checkOperationEvidence(root, runID string, snap Snapshot) error {
-	op := snap.CurrentOperation
-	if op == nil || op.State != OpCompleted {
-		return nil
+	for _, op := range snap.allOperations() {
+		if op == nil || op.State != OpCompleted {
+			continue
+		}
+		res, err := LoadResult(root, runID, op.Seq)
+		if err != nil {
+			return fmt.Errorf("state: completed operation %d lacks its result artifact: %w", op.Seq, err)
+		}
+		if err := operationMatchesResult(op, res); err != nil {
+			return err
+		}
 	}
-	res, err := LoadResult(root, runID, op.Seq)
-	if err != nil {
-		return fmt.Errorf("state: completed operation %d lacks its result artifact: %w", op.Seq, err)
-	}
-	return operationMatchesResult(op, res)
+	return nil
 }
 
 // checkCompletionPreservation enforces the cleanup lifecycle around the
@@ -964,7 +1072,16 @@ func (w *Writer) Save(next Snapshot) error {
 		return fmt.Errorf("state: writer has unresolved durability uncertainty, reconcile first: %w", ErrMaybeVisible)
 	}
 	next.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	nextHW, err := checkSeqAdvance(w.snap.OpSeqHighWater, w.snap.CurrentOperation, next.CurrentOperation, next.OpSeqHighWater)
+	newOp := addedOperation(w.snap, next)
+	var seqPrev *Operation
+	if newOp == nil {
+		seqPrev = w.snap.CurrentOperation
+	}
+	var seqNext *Operation
+	if newOp != nil {
+		seqNext = newOp
+	}
+	nextHW, err := checkSeqAdvance(w.snap.OpSeqHighWater, seqPrev, seqNext, next.OpSeqHighWater)
 	if err != nil {
 		return err
 	}
@@ -978,6 +1095,9 @@ func (w *Writer) Save(next Snapshot) error {
 	if next.Revision != w.snap.Revision+1 {
 		return fmt.Errorf("state: snapshot revision %d does not follow %d: %w", next.Revision, w.snap.Revision, ErrConflict)
 	}
+	if next.RecoveryAccountedSeq < w.snap.RecoveryAccountedSeq {
+		return fmt.Errorf("state: recovery_accounted_seq must not decrease")
+	}
 	if next.Generation < w.snap.Generation {
 		return fmt.Errorf("state: snapshot generation must not decrease")
 	}
@@ -987,10 +1107,15 @@ func (w *Writer) Save(next Snapshot) error {
 	if !snapApprovalEqual(next.Approval, w.snap.Approval) {
 		return fmt.Errorf("state: approval inputs are immutable")
 	}
-	if err := checkReservationAdvance(w.snap.Reservations, next.Reservations, w.snap.CurrentOperation, next.CurrentOperation); err != nil {
+	if w.snap.ApprovedTip != "" && next.ApprovedTip != "" && w.snap.ApprovedTip != next.ApprovedTip {
+		if err := checkApprovedTipAdvance(w.root, w.runID, w.snap, next); err != nil {
+			return err
+		}
+	}
+	if err := checkReservationAdvance(w.snap.Reservations, next.Reservations, nil, newOp); err != nil {
 		return err
 	}
-	if err := checkOperationAdvance(w.root, w.runID, w.snap.CurrentOperation, next.CurrentOperation, next.ResultRefs); err != nil {
+	if err := checkAllOperationTransitions(w.root, w.runID, w.snap, next); err != nil {
 		return err
 	}
 	if err := w.checkConfirmed(next.ResultRefs); err != nil {
@@ -1002,8 +1127,12 @@ func (w *Writer) Save(next Snapshot) error {
 	if err := checkOperationEvidence(w.root, w.runID, next); err != nil {
 		return err
 	}
-	if err := checkCompletionPreservation(w.root, w.runID, w.snap.CurrentOperation, next.CurrentOperation); err != nil {
-		return err
+	for _, op := range next.allOperations() {
+		if op != nil {
+			if err := checkCompletionPreservation(w.root, w.runID, w.snap.operation(op.Seq), op); err != nil {
+				return err
+			}
+		}
 	}
 	data, err := json.Marshal(next)
 	if err != nil {
@@ -1048,7 +1177,7 @@ func (w *Writer) checkConfirmed(refs []uint64) error {
 }
 
 // StoreResult durably installs one immutable result artifact for the
-// writer's persisted current operation intent. The artifact must match the
+// writer's persisted operation intent, selected by sequence. The artifact must match the
 // durable intent in sequence, kind, task and applicable candidate and
 // parent identity: results cannot be preinstalled before their intent
 // exists, and a new intent can never adopt a foreign artifact. The artifact
@@ -1068,8 +1197,8 @@ func (w *Writer) StoreResult(res Result) error {
 	if res.RunID != w.runID {
 		return fmt.Errorf("state: result run mismatch")
 	}
-	op := w.snap.CurrentOperation
-	if op == nil || op.Seq != res.Seq {
+	op := w.snap.operation(res.Seq)
+	if op == nil {
 		return fmt.Errorf("state: result seq %d has no matching operation intent", res.Seq)
 	}
 	if err := operationMatchesResult(op, res); err != nil {
@@ -1153,6 +1282,67 @@ func (w *Writer) CheckLaunchAllowed() error {
 		return fmt.Errorf("state: writer has no durable execution ownership: %w", ErrFenced)
 	}
 	return checkLaunchAllowed(w.root, w.Hooks)
+}
+
+// CheckOwnedLaunchAllowed permits explicitly listed, durable operations in
+// this writer's run while preserving the root-wide fence for every other
+// run and every unlisted or uncertain operation.
+func (w *Writer) CheckOwnedLaunchAllowed(owned []uint64) error {
+	if !w.Durable() {
+		return fmt.Errorf("state: writer has no durable execution ownership: %w", ErrFenced)
+	}
+	allow := map[uint64]bool{}
+	for _, seq := range owned {
+		if seq <= w.ownedAfter {
+			return fmt.Errorf("state: operation %d predates this writer's ownership: %w", seq, ErrFenced)
+		}
+		if seq == 0 || allow[seq] {
+			return fmt.Errorf("state: invalid owned operation list: %w", ErrFenced)
+		}
+		allow[seq] = true
+	}
+	canon := w.root
+	runs, err := os.ReadDir(filepath.Join(canon, runsDirName))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("state: cannot list runs: %w", err)
+	}
+	for _, e := range runs {
+		if !e.IsDir() || ValidateRunID(e.Name()) != nil {
+			continue
+		}
+		snap, err := loadFrom(canon, e.Name())
+		if err != nil {
+			return fmt.Errorf("state: run %s snapshot unreadable, execution fenced: %v", e.Name(), err)
+		}
+		if e.Name() != w.runID {
+			if snap.HasUnresolvedExecution() {
+				return fmt.Errorf("state: run %s has unresolved execution: %w", e.Name(), ErrFenced)
+			}
+		} else {
+			seen := map[uint64]bool{}
+			for _, op := range snap.allOperations() {
+				if op == nil {
+					continue
+				}
+				if !allow[op.Seq] || (op.State != OpIntended && op.State != OpStarted) {
+					return fmt.Errorf("state: operation %d is not an allowed owned launch: %w", op.Seq, ErrFenced)
+				}
+				seen[op.Seq] = true
+			}
+			for seq := range allow {
+				if !seen[seq] {
+					return fmt.Errorf("state: operation %d is not an outstanding owned launch: %w", seq, ErrFenced)
+				}
+			}
+		}
+		if err := syncDir(RunDir(canon, e.Name()), w.Hooks); err != nil {
+			return fmt.Errorf("state: cannot establish run %s snapshot durability: %w: %w", e.Name(), err, ErrFenced)
+		}
+	}
+	return nil
 }
 
 // CheckLaunchAllowed checks the root-wide fence without acquiring a lock.

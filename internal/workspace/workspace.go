@@ -283,6 +283,14 @@ func (s *Store) DevPath(taskID string) string {
 	return filepath.Join(s.TaskDir(taskID), "dev")
 }
 
+// DevPathAt returns a distinct developer checkout for a generation.
+func (s *Store) DevPathAt(taskID, generation string) string {
+	if generation == "" {
+		return s.DevPath(taskID)
+	}
+	return filepath.Join(s.TaskDir(taskID), "dev-"+generation)
+}
+
 // ExecutionUncertain reports whether a Git subprocess left its group unsettled.
 func (s *Store) ExecutionUncertain() bool { return s.runner.Fenced() }
 
@@ -294,7 +302,23 @@ func (s *Store) CheckDev(ctx context.Context, taskID, parent string, parentEnv [
 	if err := s.CheckApprovedTip(parent); err != nil {
 		return err
 	}
-	devPath := s.DevPath(taskID)
+	return s.CheckDevAt(ctx, taskID, "", parent, parentEnv)
+}
+
+// CheckDevAt checks a detached checkout against its recorded parent.
+func (s *Store) CheckDevAt(ctx context.Context, taskID, generation, parent string, parentEnv []string) error {
+	if err := checkSlug(taskID); err != nil {
+		return err
+	}
+	if generation != "" {
+		if err := checkAttempt(generation); err != nil {
+			return err
+		}
+	}
+	if err := checkCommitID(parent); err != nil {
+		return err
+	}
+	devPath := s.DevPathAt(taskID, generation)
 	if err := s.checkWorktreeHead(ctx, devPath, parent, parentEnv); err != nil {
 		return err
 	}
@@ -452,30 +476,51 @@ func (s *Store) PrepareDev(ctx context.Context, taskID string, parentEnv []strin
 	if err != nil {
 		return "", "", err
 	}
-	devPath = s.DevPath(taskID)
-	if err := s.preflightDestination(devPath); err != nil {
-		return "", "", err
+	devPath, err = s.PrepareDevAt(ctx, taskID, "", parent, parentEnv)
+	return devPath, parent, err
+}
+
+// PrepareDevAt creates or validates a checkout at a recorded local parent.
+func (s *Store) PrepareDevAt(ctx context.Context, taskID, generation, parent string, parentEnv []string) (string, error) {
+	if err := checkSlug(taskID); err != nil {
+		return "", err
 	}
-	if _, statErr := os.Lstat(devPath); statErr == nil {
-		if err := s.checkWorktreeHead(ctx, devPath, parent, parentEnv); err != nil {
-			return "", "", err
+	if generation != "" {
+		if err := checkAttempt(generation); err != nil {
+			return "", err
 		}
-		return devPath, parent, nil
 	}
-	if err := os.MkdirAll(s.TaskDir(taskID), 0o755); err != nil {
-		return "", "", fmt.Errorf("workspace: cannot create task directory: %v", err)
+	if err := checkCommitID(parent); err != nil {
+		return "", err
 	}
-	// Recheck after creating parent directories, before launching Git.
+	if err := s.checkCommit(ctx, parent, parentEnv); err != nil {
+		return "", err
+	}
+	devPath := s.DevPathAt(taskID, generation)
 	if err := s.preflightDestination(devPath); err != nil {
-		return "", "", err
+		return "", err
+	}
+	if _, err := os.Lstat(devPath); err == nil {
+		if err := s.checkWorktreeHead(ctx, devPath, parent, parentEnv); err != nil {
+			return "", err
+		}
+		return devPath, nil
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	if err := os.MkdirAll(s.TaskDir(taskID), 0755); err != nil {
+		return "", err
+	}
+	if err := s.preflightDestination(devPath); err != nil {
+		return "", err
 	}
 	if _, err := s.git(ctx, s.storePath, parentEnv, nil, "worktree", "add", "--quiet", "--detach", devPath, parent); err != nil {
-		return "", "", fmt.Errorf("workspace: cannot create developer worktree: %v", err)
+		return "", fmt.Errorf("workspace: cannot create developer worktree: %w", err)
 	}
-	if err := s.checkWorktreeHead(ctx, devPath, parent, parentEnv); err != nil {
-		return "", "", err
+	if err := s.CheckCheckout(ctx, devPath, parent, parentEnv); err != nil {
+		return "", err
 	}
-	return devPath, parent, nil
+	return devPath, nil
 }
 
 // Seal snapshots the complete tracked and non-ignored work product of the
@@ -488,7 +533,28 @@ func (s *Store) PrepareDev(ctx context.Context, taskID string, parentEnv []strin
 // still requires verification and review. Sealing never moves the approved
 // ref.
 func (s *Store) Seal(ctx context.Context, taskID, attempt, subject string, parentEnv []string) (candidate string, noChange bool, err error) {
+	parent, err := s.ApprovedTip(ctx, parentEnv)
+	if err != nil {
+		return "", false, err
+	}
+	return s.sealAt(ctx, taskID, "", parent, attempt, subject, parentEnv, false)
+}
+
+// SealAt seals the checkout against its recorded parent, even if the approved tip advanced.
+func (s *Store) SealAt(ctx context.Context, taskID, generation, parent, attempt, subject string, parentEnv []string) (string, bool, error) {
+	return s.sealAt(ctx, taskID, generation, parent, attempt, subject, parentEnv, true)
+}
+
+func (s *Store) sealAt(ctx context.Context, taskID, generation, parent, attempt, subject string, parentEnv []string, fresh bool) (candidate string, noChange bool, err error) {
 	if err := checkSlug(taskID); err != nil {
+		return "", false, err
+	}
+	if generation != "" {
+		if err := checkAttempt(generation); err != nil {
+			return "", false, err
+		}
+	}
+	if err := checkCommitID(parent); err != nil {
 		return "", false, err
 	}
 	if err := checkAttempt(attempt); err != nil {
@@ -497,11 +563,7 @@ func (s *Store) Seal(ctx context.Context, taskID, attempt, subject string, paren
 	if strings.TrimSpace(subject) == "" || strings.ContainsAny(subject, "\n\r") {
 		return "", false, fmt.Errorf("workspace: commit subject must be a single nonblank line")
 	}
-	parent, err := s.ApprovedTip(ctx, parentEnv)
-	if err != nil {
-		return "", false, err
-	}
-	devPath := s.DevPath(taskID)
+	devPath := s.DevPathAt(taskID, generation)
 	if err := s.preflightDestination(devPath); err != nil {
 		return "", false, err
 	}
@@ -589,8 +651,16 @@ func (s *Store) Seal(ctx context.Context, taskID, attempt, subject string, paren
 	// Git update the attempt ref in place, so even a symref planted
 	// between the check and the write cannot redirect the new value to
 	// another ref.
+	anchor := func(commit string) error {
+		args := []string{"update-ref", "--no-deref", attemptRef, commit}
+		if fresh {
+			args = append(args, strings.Repeat("0", len(parent)))
+		}
+		_, err := s.git(ctx, s.storePath, parentEnv, nil, args...)
+		return err
+	}
 	if tree == strings.TrimSpace(string(parentTreeOut)) {
-		if _, err := s.git(ctx, s.storePath, parentEnv, nil, "update-ref", "--no-deref", attemptRef, parent); err != nil {
+		if err := anchor(parent); err != nil {
 			return "", false, fmt.Errorf("workspace: cannot anchor no-change candidate: %v", err)
 		}
 		return parent, true, nil
@@ -610,7 +680,7 @@ func (s *Store) Seal(ctx context.Context, taskID, attempt, subject string, paren
 	if !isHexID(candidate) {
 		return "", false, fmt.Errorf("workspace: candidate commit is not an object ID")
 	}
-	if _, err := s.git(ctx, s.storePath, parentEnv, nil, "update-ref", "--no-deref", attemptRef, candidate); err != nil {
+	if err := anchor(candidate); err != nil {
 		return "", false, fmt.Errorf("workspace: cannot anchor candidate: %v", err)
 	}
 	return candidate, false, nil
@@ -735,6 +805,10 @@ func (s *Store) EnsureVerify(ctx context.Context, taskID, candidate, attempt str
 	if err := s.checkCommit(ctx, candidate, parentEnv); err != nil {
 		return "", err
 	}
+	symlinks, err := s.candidateSymlinks(ctx, candidate, parentEnv)
+	if err != nil {
+		return "", err
+	}
 	path := s.VerifyPath(taskID, attempt)
 	if err := s.preflightDestination(path); err != nil {
 		return "", err
@@ -754,6 +828,11 @@ func (s *Store) EnsureVerify(ctx context.Context, taskID, candidate, attempt str
 	}
 	if err := s.CheckCheckout(ctx, path, candidate, parentEnv); err != nil {
 		return "", err
+	}
+	for _, rel := range symlinks {
+		if err := checkSymlinkEscape(path, rel); err != nil {
+			return "", err
+		}
 	}
 	return path, nil
 }
@@ -1980,7 +2059,7 @@ func runGit(runner *process.Runner, maxOut int64, gitExe string, ctx context.Con
 		if res.Cleanup != process.CleanupConfirmed {
 			return nil, nil, false, fmt.Errorf("workspace: %s: cannot confirm cleanup", name)
 		}
-		return nil, append([]byte(nil), res.Stderr...), false, nil
+		return append([]byte(nil), res.Stdout...), append([]byte(nil), res.Stderr...), false, nil
 	}
 	if res.Cleanup != process.CleanupConfirmed {
 		return nil, nil, false, fmt.Errorf("workspace: %s: cannot confirm cleanup", name)

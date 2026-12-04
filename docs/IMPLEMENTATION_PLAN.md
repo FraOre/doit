@@ -13,16 +13,26 @@ The primary objective is unattended execution of an approved plan. See
 
 ### Ordering and limits
 
-The controller is the sole workflow writer. The scheduler walks the approved
-task array and selects the first pending task with every dependency approved.
-Validation rules out cycles before execution. The run carries one linear
-approved Git tip and at most one active task. A selected task runs its phases
-to approval, block or pause before selecting another. The orchestrator owns
-all launch decisions, including a decision to skip a paid phase.
+The controller is the sole workflow writer. The scheduler walks stable
+approved DAG order and selects pending tasks whose dependencies are approved.
+`limits.concurrent_developers` defaults to 1, which makes the workflow fully
+sequential. Larger approved values bound independent developer work. One
+technical-lead slot is shared between review and lead implementation; it may
+review one task while an independent developer works on another. Mandatory
+verification and Git integration share one deterministic lane held from
+candidate acceptance through any correction and re-verification. The run has
+one linear approved Git tip. The orchestrator owns all launch decisions,
+including a decision to skip a paid phase. Serialize orchestrator-owned
+workspace Git operations, including worktree setup and cleanup, candidate
+sealing, integration, and approved-ref compare-and-swap updates.
+Grant the lane in stable approved DAG order among ready candidates and do not
+let a later waiter overtake an earlier one.
 
 Measure run and task execution budgets from monotonic active time. The run
-clock starts when the controller enters `running`. The task clock starts
-when the task activates and runs while the controller is working on it.
+clock starts when the controller enters `running` and counts concurrent work
+once as elapsed wall time. Each task clock starts when the task activates and
+counts only its own active phases; time waiting for a shared lead or
+verification/integration lane is excluded.
 Persist accumulated active durations at durable phase boundaries. Account for
 work through the pause boundary before recording `paused`, and restart the
 clocks only when execution resumes. Operator pauses, quota waits and time
@@ -82,18 +92,19 @@ process, verification and publication progress within a phase.
 
 | From | Condition | Next action |
 | --- | --- | --- |
-| pending | First eligible task and remaining limits | Persist task base and workspace intent. Prepare workspace and enter implementing. |
-| implementing / correcting | Implementer is ready, process cleanup was confirmed and worktree passes integrity checks | Seal a candidate and enter verifying. |
+| pending | Next stable eligible task and remaining limits | Persist the task's remembered approved parent and workspace intent. Prepare workspace and enter implementing. |
+| implementing / correcting | Implementer is ready, process cleanup was confirmed and worktree passes integrity checks | Seal against its remembered parent. Acquire the ordered integration lane, cleanly three-way integrate onto the newest approved tip, create a new anchor and enter verifying. |
 | implementing / correcting | Safely settled command or process failure, or invalid implementation payload under an established native protocol | Apply the correction policy with compact diagnostics. Block if no path remains. |
-| verifying | Entire suite passed on the candidate and checkout is unchanged | Persist results and enter reviewing on the same candidate. |
+| verifying | Entire suite passed on the integrated candidate and checkout is unchanged | Persist results and enter reviewing on that exact candidate. |
 | verifying | A gate failed or timed out with process cleanup confirmed, or the scratch tree drifted | Apply the correction policy with the failure evidence when another correction and review are possible. Otherwise block. |
-| reviewing | Independent `approved` verdict for the exact candidate with passing mandatory gates and valid approval invariants | Persist publication intent, advance the approved ref and record approved. |
+| reviewing | Independent `approved` verdict for the exact integrated candidate with passing mandatory gates and valid approval invariants | Persist publication intent, compare-and-swap the approved ref and record approved; release the integration lane. |
 | reviewing | Valid `changes_requested` with a complete correction handoff | Persist the handoff and apply the correction policy when another correction and review are possible. Otherwise block. |
 | reviewing | Safely settled retryable invocation failure, or invalid verdict under an established native protocol | Retry review on the same candidate if a review cycle remains. Otherwise block. |
 | any active | Valid owner impediment, missing required resume session, or exhausted task budget | Persist blocked with a stable reason and workspace path. |
+| any active | Integration conflict | Preserve the task workspace, block the task and dependents, release safe task-local resources and schedule other eligible work. |
 | any active | Shared quota, authentication challenge or insufficient token telemetry | Pause the run. Resume from the stored phase where possible, with limits enforced. |
 | any active | Incompatible mandatory native CLI capability or protocol | Hold the run with a compatibility error and launch no further agent. |
-| any active | Unknown exit or external effects, ambiguous ref or state | Pause and record an integrity hold. Never start the other role while cleanup is uncertain. |
+| any active | Unknown exit or external effects, ambiguous ref or state | Pause and record a run-wide integrity hold. Never start any role while cleanup or shared integrity is uncertain. |
 
 Malformed output never becomes a verdict. A safely cleaned-up per-phase
 timeout is a phase failure and may use a remaining retry. An exhausted
@@ -141,26 +152,28 @@ state integrity failure. Terminal states are inspection-only.
    sources and Git submodules in v1; report a validation error. Do not copy
    source hooks or uncommitted changes. Pin the source object to the digest,
    using explicit paths and object IDs rather than command output prose.
-2. Record the current approved tip as the task parent. Use a detached
+2. Record the current approved tip as the task's remembered parent. Use a detached
    developer worktree from that parent at a persistent run/task path.
    Validate its identity and expected HEAD before handoffs, including
    staged, deleted and NUL-delimited untracked paths. Block unexpected
    agent-created commits, merge/rebase state or leaked runtime files.
    Preserve the worktree and index for inspection. For normal development,
    seal the complete tracked and non-ignored work product through a
-   temporary index rooted at the task parent. Include intended new files,
+   temporary index rooted at the remembered parent. Include intended new files,
    removals and mode changes. Reject new Git links and known private runtime
    and credential paths such as `.doit/` and real `.env` files.
    Suppress hooks, signing and inherited Git repository/config overrides for
    orchestrator-owned Git operations. The trusted profile and review remain
    responsible for detecting secrets in ordinary source files.
-3. Use `git write-tree` and `git commit-tree` to create the candidate
-   with one parent and the task's approved commit subject. Anchor it at a
+3. Use `git write-tree` and `git commit-tree` to seal the task candidate
+   against its remembered parent. Cleanly three-way integrate that sealed
+   change into the newest approved tip using a fresh anchor. A conflict blocks
+   the task with its workspace preserved. Anchor the integrated candidate at a
    private attempt ref before exposing it as the candidate. A tree identical
-   to the parent uses the parent commit as candidate and still goes through
+   to the integrated parent uses that commit as candidate and still goes through
    verification and review. Record that success as an explicit no-change
    approval. A candidate ref is never presented as the approved result.
-4. Verify a fresh detached checkout of the candidate. Run the gates from
+4. Verify a fresh detached checkout of the integrated candidate. Run the gates from
    the approved working directories. Require clean tracked paths and no
    unexpected non-ignored paths before and after the suite; ignored scratch
    outputs are confined to this checkout. Review a separate clean checkout
@@ -194,10 +207,16 @@ process has settled and the approved ref and task isolation still hold.
   scope sequential execution to the configured state root; other tools and
   users are separate actors. A persisted unresolved managed process fences
   all new execution under that root even after the writer lock is gone.
+- Keep one controller as the sole snapshot writer. It may coordinate multiple
+  bounded task operations using monotonically sequenced intents and immutable
+  result artifacts. Install and sync each result before a snapshot transition
+  can reference it. Readers may use the previous complete snapshot while a
+  newer operation is pending. Count concurrent run work once in elapsed wall
+  time.
 - Store one versioned JSON snapshot per run with its monotonic revision,
   controller generation, immutable input references, version and identity
   metadata, task/session records, reservations, gate and verdict results,
-  usage and current operation. Use owner-only directories/files. Write to a
+  usage and all active operations keyed by sequence. Use owner-only directories/files. Write to a
   temporary file in the same directory, sync the file, close it, rename to
   the target, sync the parent directory and surface any failure. A log is
   supplemental. Decisions come from the snapshot and Git evidence. Corruption
@@ -224,7 +243,8 @@ process has settled and the approved ref and task isolation still hold.
   role. Cooperative wrappers keep descendants in the managed group.
   Deliberately detached processes need operator-managed isolation.
   [Go subprocess package](https://pkg.go.dev/os/exec)
-- On recovery, a completed durable operation transitions once. A pending
+- On recovery, reconcile every in-flight sequence-addressed operation in
+  sequence order. A completed durable operation transitions once. A pending
   ref update with matching parent, candidate and valid recorded proof can
   be finished, or finalized if the ref already equals the candidate.
   A third ref value, missing candidate or damaged checkpoint pauses.
@@ -410,7 +430,43 @@ uses internal fake adapters.
 - **Verification and done** Run `go test ./... -run TestSingleTaskLoop`.
   The printed approved checkpoint and verified/reviewed commit are identical.
 
-## Milestone 2 — Connect and validate the native CLIs
+## Milestone 2 — Schedule bounded concurrent simulated runs
+
+**Exit gate** `go test ./... -run 'TestSchedulePlan|TestReconcilePlan'`
+exercises simulated concurrency and recovery of provable outcomes before
+native adapter work.
+
+### MVP-07 — Schedule bounded multi-task execution
+
+- **Objective and dependencies** Extend the first loop to full bounded task-DAG execution.
+  Depends on MVP-06.
+- **Scope and deliverables** Add deterministic eligible-task selection,
+  transitive waiting explanations, isolated task workspaces, serialized
+  integration, concurrent developer limit, one shared lead slot and aggregate
+  terminal outcomes. Use the [MVP-07 handoff](MVP-07_HANDOFF.md). Provide fake
+  multi-task fixtures before native concurrency.
+- **Constraints** `limits.concurrent_developers` defaults to 1 and makes
+  execution sequential. Higher values allow only independent developer work.
+  Stable approved DAG order resolves ties. Remember each task's approved
+  parent; seal its work, cleanly three-way integrate into the newest approved
+  tip with a new anchor, then verify and review that exact candidate. Keep one
+  integration lane through correction cycles. A conflict blocks the task and
+  dependents with work preserved; root integrity/cleanup faults hold the run.
+  The lead slot is single and shared by review and lead implementation; it
+  may overlap review with an independent developer. Serialize state writes
+  and Git/CAS integration.
+- **Acceptance and tests** `TestSchedulePlan` covers forward, diamond and
+  blocked dependencies, independent continuation, deterministic ties, default
+  sequential mode, bounded fake concurrency, review/developer overlap,
+  single-lead and integration-lane exclusion, stale-base three-way integration,
+  conflict preservation and fresh task paths on the approved lineage. Assert
+  no blocked file appears in an independent checkout.
+- **Verification and done** Run the milestone exit gate and targeted process
+  lifecycle checks. Independent approved checkpoints form one auditable
+  history. Defer public resume/retry and generation-bound controls to MVP-08
+  and MVP-09.
+
+## Milestone 3 — Connect and validate the native CLIs
 
 **Exit gate** `go test ./... -run TestNativeAdapterFlow` executes the complete
 loop against fake executables speaking native formats, with fresh developer
@@ -423,7 +479,7 @@ until the recovery and workspace safety gates pass.
 ### MVP-10 — Implement wrapped OpenCode development
 
 - **Objective and dependencies** Normalize supported OpenCode CLI turns.
-  Depends on MVP-03 and MVP-06.
+  Depends on MVP-03 and MVP-07.
 - **Scope and deliverables** Build argv and model/variant rendering, bounded
   JSONL parsing, wrapper diagnostics, exact session lookup and persistence,
   final developer envelope extraction and typed outcomes.
@@ -441,7 +497,7 @@ until the recovery and workspace safety gates pass.
 ### MVP-11 — Implement Codex review and bounded lead corrections
 
 - **Objective and dependencies** Normalize supported Codex lead turns.
-  Depends on MVP-03 and MVP-06.
+  Depends on MVP-03 and MVP-07.
 - **Scope and deliverables** Build no-daemon fresh/resume argv, fixed
   read-only review overrides, embedded schemas, last-message artifact,
   native thread capture and strict terminal checks. Bind lead correction
@@ -488,26 +544,11 @@ until the recovery and workspace safety gates pass.
   Record the actual versions, invocations and verdict or hold. Record
   unverified behavior when the experiment is pending or stops early.
 
-## Milestone 3 — Schedule multiple tasks and recover interrupted work
+## Milestone 4 — Recover and control unattended runs
 
-**Exit gate** `go test ./... -run 'TestSchedulePlan|TestResumeAfterCrash|TestRunControls'`
+**Exit gate** `go test ./... -run 'TestResumeAfterCrash|TestRunControls'`
 proves that a multi-task run survives an interruption, retains approved work
 and lets an independent task proceed after a safe block.
-
-### MVP-07 — Schedule the plan on an approved-only tip
-
-- **Objective and dependencies** Extend the first loop to the full task DAG.
-  Depends on MVP-06.
-- **Scope and deliverables** Add deterministic selection, transitive waiting
-  explanations, per-task checkout reuse and aggregate terminal outcomes.
-- **Constraints** Execute serially in original eligible order. Each task
-  gets the current approved tip. Blocked commits or dirty trees stay separate.
-- **Acceptance and tests** `TestSchedulePlan` covers forward, diamond and
-  blocked dependencies, independent continuation, deterministic ties and
-  fresh task paths on the approved lineage. Assert no blocked file appears
-  in an independent checkout.
-- **Verification and done** Run `go test ./... -run TestSchedulePlan`.
-  Independent approved checkpoints form one auditable history.
 
 ### MVP-08 — Reconcile interrupted operations
 
@@ -521,7 +562,9 @@ and lets an independent task proceed after a safe block.
   launch intent, dirty developer work, gate execution and between both
   publication writes. Exercise old, new and foreign approved ref values,
   preserved active budgets and separate uncertain-duration debits after a
-  crash, durable native session recovery and no repetition of approved tasks.
+  crash, durable native session recovery, multiple in-flight operations
+  reconciled in sequence and no repetition of approved tasks. A shared
+  unresolved process or integrity fault retains the run-wide launch fence.
 - **Verification and done** Run `go test ./... -run TestResumeAfterCrash`.
   Only known-safe phases advance automatically and the hold spans runs.
 
@@ -537,14 +580,15 @@ and lets an independent task proceed after a safe block.
   No controller or PID discovery by process name.
 - **Acceptance and tests** `TestRunControls` covers active and idle
   controls, duplicate/stale requests, status during atomic writes, paused
-  gate completion, signal-driven interruption and stop with uncertain cleanup.
+  gate completion, multiple active task statuses, signal-driven interruption
+  and stop with uncertain cleanup across all active operations.
   A fake-clock test pauses longer than both active limits, for operator and
   quota pauses, and confirms unchanged budget on resume. A pending pause
   leaves an in-flight gate's timeout in force.
 - **Verification and done** Run `go test ./... -run TestRunControls`.
   A user can pause, observe and resume an unattended fake run independently.
 
-## Milestone 4 — Account for usage, report outcomes and validate release
+## Milestone 5 — Account for usage, report outcomes and validate release
 
 **Exit gate** The complete native-free suite passes on both operating
 systems. Reuse early native smoke evidence. An owner-selected dogfooding run
@@ -563,8 +607,9 @@ validates remaining integration gaps after the recovery and workspace gates.
   billing. Token budgets gate the next paid turn after observation.
 - **Acceptance and tests** `TestUsageBudget` covers cumulative resume,
   repeated and regressing counters, per-step deduplication, interrupted
-  baselines, incomplete coverage, delayed quota and shared budget across
-  tasks. Prove quota or exhausted usage causes zero extra paid spawns.
+  baselines, incomplete coverage, delayed quota and shared role budget across
+  concurrently active tasks. Prove reservations remain atomic and quota or
+  exhausted usage causes zero extra paid spawns.
 - **Verification and done** Run `go test ./... -run TestUsageBudget`.
   Status and state explain hard counts and unknown or partial token totals.
 
@@ -581,7 +626,8 @@ validates remaining integration gaps after the recovery and workspace gates.
   excerpts small and sanitize control characters and known secret values.
 - **Acceptance and tests** `TestRunReport` compares stable JSON and human
   views for success, failure, partial usage and a long paused interval with
-  separate active and elapsed durations. `TestLogFollow` covers
+  separate run active wall time, per-task active time, summed process time,
+  and elapsed duration under overlap. `TestLogFollow` covers
   task filter, incomplete last line and writer exit. Both assert zero adapter
   invocations and no planted secret in rendered output.
 - **Verification and done** Run `go test ./... -run 'TestRunReport|TestLogFollow'`.

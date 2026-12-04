@@ -524,6 +524,142 @@ func TestAtomicState(t *testing.T) {
 	}
 }
 
+func TestOutstandingOperationsAndOwnedLaunch(t *testing.T) {
+	root, err := CanonicalRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := CreateRun(root, testApproval(t, root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	add := func(seq uint64, task string) {
+		n := w.Snapshot()
+		n.Revision++
+		n.OpSeqHighWater = seq
+		n.Operations = append(n.Operations, PaidIntent(seq, OpDevelop, task, RoleDeveloper, 1000))
+		n.Reservations.DeveloperInvocations++
+		n.Reservations.DeveloperAttempts[task]++
+		if err := w.Save(n); err != nil {
+			t.Fatalf("add operation %d: %v", seq, err)
+		}
+	}
+	add(1, "alpha")
+	add(2, "beta")
+	if err := w.CheckLaunchAllowed(); !errors.Is(err, ErrFenced) {
+		t.Fatalf("strict launch check should fence outstanding operations: %v", err)
+	}
+	if err := w.CheckOwnedLaunchAllowed([]uint64{1, 2}); err != nil {
+		t.Fatalf("owned intents should be launchable: %v", err)
+	}
+	if err := w.CheckOwnedLaunchAllowed([]uint64{1}); !errors.Is(err, ErrFenced) {
+		t.Fatalf("unlisted operation should fence launch: %v", err)
+	}
+	runID := w.RunID()
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	w, err = Acquire(root, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if err := w.CheckOwnedLaunchAllowed([]uint64{1, 2}); !errors.Is(err, ErrFenced) {
+		t.Fatalf("reopened writer must fence inherited operations: %v", err)
+	}
+	for _, seq := range []uint64{2, 1} {
+		op := w.Snapshot().operation(seq)
+		if err := w.StoreResult(Result{Version: 1, Seq: seq, RunID: w.RunID(), Kind: op.Kind, TaskID: op.TaskID, Passed: true, DurationMs: 1, Cleanup: CleanupConfirmed, CleanupDetail: "finished"}); err != nil {
+			t.Fatalf("store result %d: %v", seq, err)
+		}
+		n := w.Snapshot()
+		n.Revision++
+		n.ResultRefs = append(n.ResultRefs, seq)
+		n.operation(seq).State = OpCompleted
+		n.operation(seq).Cleanup = CleanupConfirmed
+		n.operation(seq).CleanupDetail = "finished"
+		if err := w.Save(n); err != nil {
+			t.Fatalf("complete operation %d out of order: %v", seq, err)
+		}
+	}
+	got, err := Load(root, w.RunID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.HasUnresolvedExecution() {
+		t.Fatal("all completed operations should clear execution fence")
+	}
+}
+
+func TestRecoveryAccountingCapacityAndTipAdvance(t *testing.T) {
+	root, err := CanonicalRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := CreateRun(root, testApproval(t, root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if err := w.CheckEvidenceCapacity(0, 0, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.CheckEvidenceCapacity(maxRefs+1, 0, 0, 0); err == nil {
+		t.Fatal("expected result capacity exhaustion")
+	}
+	if err := w.CheckEvidenceCapacity(-1, 0, 0, 0); err == nil {
+		t.Fatal("negative capacity request must fail")
+	}
+
+	oldTip, newTip := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	mustSave(t, w, func(s *Snapshot) { s.ApprovedTip = oldTip })
+	op := &Operation{Seq: 1, Kind: OpPublish, TaskID: "alpha", Candidate: newTip, ExpectedOld: oldTip, ExpectedNew: newTip, InFlightAllowanceMs: 1000, RunActiveAtIntentMs: 17, TaskActiveAtIntentMs: 9, State: OpIntended}
+	mustSave(t, w, func(s *Snapshot) { s.CurrentOperation = op })
+	if err := w.StoreResult(Result{Version: 1, Seq: 1, RunID: w.RunID(), Kind: OpPublish, TaskID: "alpha", Candidate: newTip, Passed: true, DurationMs: 1, Cleanup: CleanupConfirmed, CleanupDetail: "finished"}); err != nil {
+		t.Fatal(err)
+	}
+	n := w.Snapshot()
+	n.Revision++
+	n.ResultRefs = append(n.ResultRefs, 1)
+	n.CurrentOperation.State = OpCompleted
+	n.CurrentOperation.Cleanup = CleanupConfirmed
+	n.CurrentOperation.CleanupDetail = "finished"
+	n.ApprovedTip = newTip
+	if err := w.Save(n); err == nil {
+		t.Fatal("tip advance without approved task must fail")
+	}
+	n.Tasks = []TaskState{{ID: "alpha", State: TaskApproved, Candidate: newTip}}
+	if err := w.Save(n); err != nil {
+		t.Fatalf("publish evidence should authorize tip advance: %v", err)
+	}
+	changedBaseline := w.Snapshot()
+	changedBaseline.Revision++
+	changedBaseline.CurrentOperation.RunActiveAtIntentMs++
+	if err := w.Save(changedBaseline); err == nil {
+		t.Fatal("intent active-time baseline must be immutable")
+	}
+
+	accounted := w.Snapshot()
+	accounted.Revision++
+	accounted.RecoveryAccountedSeq = 1
+	if err := w.Save(accounted); err != nil {
+		t.Fatalf("recovery accounting save: %v", err)
+	}
+	decreased := w.Snapshot()
+	decreased.Revision++
+	decreased.RecoveryAccountedSeq = 0
+	if err := w.Save(decreased); err == nil {
+		t.Fatal("recovery accounting sequence must not regress")
+	}
+	ahead := w.Snapshot()
+	ahead.Revision++
+	ahead.RecoveryAccountedSeq = ahead.OpSeqHighWater + 1
+	if err := w.Save(ahead); err == nil {
+		t.Fatal("recovery accounting sequence must not exceed high-water mark")
+	}
+}
+
 // TestStateHelperAcquire is re-executed as a separate controller process by
 // TestWriterLock. It does nothing unless the helper environment is set.
 func TestStateHelperAcquire(t *testing.T) {

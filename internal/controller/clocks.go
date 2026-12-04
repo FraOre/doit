@@ -25,11 +25,13 @@ import (
 // sealing, verification setup, publication) are included. Uncertain
 // debits stay separate in UncertainBudgetMs.
 type activeClocks struct {
-	runBaseMs  int64
-	taskBaseMs int64
-	runStart   time.Time
-	taskStart  time.Time
-	now        func() time.Time
+	runBaseMs   int64
+	taskBaseMs  int64
+	runStart    time.Time
+	taskStart   time.Time
+	now         func() time.Time
+	taskElapsed time.Duration
+	plan        *planExecution
 }
 
 func newActiveClocks(runBaseMs, taskBaseMs int64) *activeClocks {
@@ -42,6 +44,42 @@ func newActiveClocks(runBaseMs, taskBaseMs int64) *activeClocks {
 }
 
 func (c *activeClocks) startTask() { c.taskStart = c.now() }
+
+func (c *activeClocks) stopTask() { c.stopTaskAt(c.now()) }
+
+func (c *activeClocks) stopTaskAt(at time.Time) {
+	if !c.taskStart.IsZero() {
+		c.taskElapsed += max(0, at.Sub(c.taskStart))
+		c.taskStart = time.Time{}
+	}
+}
+
+func (c *activeClocks) checkLaunch(w *state.Writer) error {
+	if c == nil || c.plan == nil {
+		return w.CheckLaunchAllowed()
+	}
+	p := c.plan
+	if err := p.ctx.Err(); err != nil {
+		return err
+	}
+	if p.hold != "" {
+		return fmt.Errorf("controller: launches stopped: %w", state.ErrFenced)
+	}
+	owned := make([]uint64, 0, len(p.running))
+	for seq := range p.running {
+		owned = append(owned, seq)
+	}
+	return w.CheckOwnedLaunchAllowed(owned)
+}
+
+// anchorIntent records the measured checkpoints underlying a subprocess's
+// allowance so crash recovery can subtract already observed active time.
+func (c *activeClocks) anchorIntent(op *state.Operation) {
+	if c != nil && c.plan != nil {
+		op.RunActiveAtIntentMs = c.liveRunMs()
+		op.TaskActiveAtIntentMs = c.liveTaskMs()
+	}
+}
 
 func (c *activeClocks) liveRun() time.Duration {
 	if c == nil {
@@ -58,7 +96,7 @@ func (c *activeClocks) liveTask() time.Duration {
 	if c == nil {
 		return 0
 	}
-	d := time.Duration(c.taskBaseMs) * time.Millisecond
+	d := time.Duration(c.taskBaseMs)*time.Millisecond + c.taskElapsed
 	if !c.taskStart.IsZero() {
 		d += c.now().Sub(c.taskStart)
 	}
@@ -115,12 +153,13 @@ func (c *activeClocks) applyActive(snap *state.Snapshot, taskID string) {
 	if liveRun > snap.RunActiveMs {
 		snap.RunActiveMs = liveRun
 	}
-	liveTask := c.liveTaskMs()
 	for i := range snap.Tasks {
-		if snap.Tasks[i].ID == taskID {
-			if liveTask > snap.Tasks[i].ActiveMs {
-				snap.Tasks[i].ActiveMs = liveTask
-			}
+		task := &snap.Tasks[i]
+		switch {
+		case c.plan != nil:
+			task.ActiveMs = max(task.ActiveMs, c.plan.tasks[task.ID].clock.liveTaskMs())
+		case task.ID == taskID:
+			task.ActiveMs = max(task.ActiveMs, c.liveTaskMs())
 		}
 	}
 }
@@ -224,8 +263,9 @@ func saveGitIntent(w *state.Writer, taskID, taskParent, candidate, attempt strin
 	if clocks != nil {
 		lim := approvalLimits(snap)
 		op.InFlightAllowanceMs = allowanceMs(clocks.remaining(lim))
+		clocks.anchorIntent(op)
 	}
-	if err := w.CheckLaunchAllowed(); err != nil {
+	if err := clocks.checkLaunch(w); err != nil {
 		return 0, err
 	}
 	nxt := w.Snapshot()
@@ -328,12 +368,18 @@ func allowanceMs(d time.Duration) int64 {
 	return (d + time.Millisecond - 1).Milliseconds()
 }
 
-func markUncertain(snap *state.Snapshot, taskID string, durationMs int64) {
+func markUncertain(snap *state.Snapshot, op *state.Operation, durationMs int64, concurrent bool) {
 	snap.RunActiveIncomplete = true
-	snap.UncertainBudgetMs += max(0, snap.CurrentOperation.InFlightAllowanceMs-durationMs)
+	debit := max(0, op.InFlightAllowanceMs-durationMs)
+	if concurrent {
+		snap.UncertainBudgetMs = max(snap.UncertainBudgetMs, debit)
+	} else {
+		snap.UncertainBudgetMs += debit
+	}
 	for i := range snap.Tasks {
-		if snap.Tasks[i].ID == taskID {
+		if snap.Tasks[i].ID == op.TaskID {
 			snap.Tasks[i].ActiveIncomplete = true
+			snap.Tasks[i].UncertainBudgetMs += debit
 		}
 	}
 }
@@ -352,26 +398,63 @@ func runManaged(ctx context.Context, w *state.Writer, runner *process.Runner, sp
 	})
 }
 
+type processCompletion struct {
+	result process.Result
+	err    error
+}
+
+type planContextKey struct{}
+
+// The controller persists events while a worker owns the subprocess. Disk
+// latency cannot delay the subprocess's deadline or stream draining.
 func runObserved(ctx context.Context, runner *process.Runner, spec process.Spec, saveStart func(int) error) (process.Result, error, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	startSaved := make(chan error, 1)
-	spec.OnStart = func(pid int) {
-		// Keep the runner's deadline and stream draining independent of
-		// disk latency. This is the only writer during the invocation.
-		go func() {
-			err := saveStart(pid)
-			if err != nil {
+	started := make(chan int, 1)
+	done := make(chan processCompletion, 1)
+	spec.OnStart = func(pid int) { started <- pid }
+	var events <-chan developerEvent
+	p, _ := ctx.Value(planContextKey{}).(*planExecution)
+	if p != nil {
+		p.poll()
+		events = p.events
+		spec.StartGuard = p.guardStart
+	}
+	go func() {
+		result, err := runner.Run(ctx, spec)
+		if p != nil {
+			p.observeCleanup(result, err)
+		}
+		done <- processCompletion{result, err}
+	}()
+	var saveErr error
+	save := func(pid int) {
+		saveErr = saveStart(pid)
+		if saveErr != nil {
+			cancel()
+		}
+		started = nil
+	}
+	for {
+		select {
+		case pid := <-started:
+			save(pid)
+		case event := <-events:
+			p.consume(event)
+			if p.err != nil {
 				cancel()
 			}
-			startSaved <- err
-		}()
+		case completion := <-done:
+			if completion.result.Started && started != nil {
+				save(<-started)
+			}
+			if p != nil && saveErr == nil {
+				p.poll()
+				saveErr = p.err
+			}
+			return completion.result, completion.err, saveErr
+		}
 	}
-	result, err := runner.Run(ctx, spec)
-	if result.Started {
-		return result, err, <-startSaved
-	}
-	return result, err, nil
 }
 
 func processFailure(result process.Result, runErr error) (detail string, uncertain bool) {
@@ -398,13 +481,26 @@ func processFailure(result process.Result, runErr error) (detail string, uncerta
 }
 
 func finishProcess(w *state.Writer, snap state.Snapshot, result state.Result, clocks *activeClocks) error {
-	result.Attempt = snap.CurrentOperation.Attempt
-	result.GitProcesses = snap.CurrentOperation.GitProcesses
+	op := snap.CurrentOperation
+	background := op == nil || op.Seq != result.Seq
+	index := -1
+	if background {
+		for i, pending := range snap.Operations {
+			if pending.Seq == result.Seq {
+				op, index = pending, i
+				break
+			}
+		}
+		if index < 0 {
+			return fmt.Errorf("controller: no intent for result %d", result.Seq)
+		}
+	}
+	result.Attempt = op.Attempt
+	result.GitProcesses = op.GitProcesses
 	if err := w.StoreResult(result); err != nil {
 		return err
 	}
 	snap.Revision++
-	op := snap.CurrentOperation
 	op.State = state.OpCompleted
 	op.Cleanup = result.Cleanup
 	op.CleanupDetail = result.CleanupDetail
@@ -412,7 +508,7 @@ func finishProcess(w *state.Writer, snap state.Snapshot, result state.Result, cl
 	snap.ResultRefs = append(snap.ResultRefs, result.Seq)
 	clocks.applyActive(&snap, result.TaskID)
 	if result.Cleanup == state.CleanupUncertain {
-		markUncertain(&snap, result.TaskID, result.DurationMs)
+		markUncertain(&snap, op, result.DurationMs, clocks.plan != nil)
 	}
 	if err := w.Save(snap); err != nil {
 		return err
@@ -420,5 +516,11 @@ func finishProcess(w *state.Writer, snap state.Snapshot, result state.Result, cl
 	if result.Cleanup == state.CleanupUncertain {
 		return nil
 	}
-	return clearCompletedOp(w)
+	if !background {
+		return clearCompletedOp(w)
+	}
+	snap = w.Snapshot()
+	snap.Revision++
+	snap.Operations = append(snap.Operations[:index], snap.Operations[index+1:]...)
+	return w.Save(snap)
 }

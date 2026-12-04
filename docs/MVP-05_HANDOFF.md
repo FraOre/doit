@@ -30,8 +30,10 @@ to reconcile interrupted work.
    identity metadata. Retain the approved plan bytes and fingerprints,
    normalized configuration, base and pinned executable identities. Include
    run and task state, sessions, workspace references, reservations, usage,
-   gate and verdict evidence, compact task summaries and the current
-   operation. Bound stored output and normalized fields. Fail closed on
+   gate and verdict evidence, compact task summaries and active operations
+   addressed by sequence. A single controller serializes snapshot writes
+   while bounded task operations overlap. Bound stored output and normalized
+   fields. Fail closed on
    malformed or incompatible state so it cannot authorize execution.
 3. **Make writes atomic and durable.** Write to a temporary file in the
    destination directory, sync the file, close it, rename to the target, then
@@ -53,7 +55,8 @@ to reconcile interrupted work.
 5. **Record immutable operation results.** Store each bounded normalized
    result as owner-only JSON keyed by operation sequence. Install and sync
    the artifact before publishing a snapshot that references it. Record the
-   outcome and cleanup evidence before advancing. An unreferenced artifact
+   outcome and cleanup evidence before advancing. Readers may use the prior
+   complete snapshot while a newer operation is pending. An unreferenced artifact
    left by an interrupted write cannot authorize a transition. Preserve the
    fields needed to bind a later publication intent to the task parent,
    candidate, gate and review operation IDs and expected old and new tips.

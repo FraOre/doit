@@ -24,8 +24,9 @@ type runGateArgs struct {
 	parentEnv  []string
 	// attempt scopes the verification checkout per implementation attempt,
 	// so the same commit sealed from different attempts gets fresh checkouts.
-	attempt string
-	clocks  *activeClocks
+	attempt    string
+	clocks     *activeClocks
+	gateOffset int
 }
 
 type runGateOut struct {
@@ -75,7 +76,7 @@ func runGateSuite(ctx context.Context, a *runGateArgs) (*runGateOut, error) {
 	}
 
 	approval := snap.Approval
-	if len(approval.GatePaths) != len(a.task.Verification) || len(approval.GateSHA256) != len(a.task.Verification) {
+	if len(approval.GatePaths) != len(approval.GateSHA256) || a.gateOffset+len(a.task.Verification) > len(approval.GatePaths) {
 		return nil, fmt.Errorf("controller: gate fingerprint mismatch")
 	}
 	childEnv, err := process.BuildEnv(a.parentEnv, approval.Config.Verification.InheritEnv, approval.Config.Verification.Env)
@@ -90,12 +91,12 @@ func runGateSuite(ctx context.Context, a *runGateArgs) (*runGateOut, error) {
 			out.failureDetail = command + ": " + shortMsg(err)
 			return out, nil
 		}
-		exe := approval.GatePaths[i]
-		if err := verifyExeIdentity(exe, approval.GateSHA256[i]); err != nil {
+		exe := approval.GatePaths[a.gateOffset+i]
+		if err := verifyExeIdentity(exe, approval.GateSHA256[a.gateOffset+i]); err != nil {
 			out.failureDetail, out.blocked = command+": "+shortMsg(err), true
 			return out, nil
 		}
-		if err := w.CheckLaunchAllowed(); err != nil {
+		if err := a.clocks.checkLaunch(w); err != nil {
 			return nil, err
 		}
 		deadline := clampGate(lim, gate, a.clocks.remainingTask(lim), a.clocks.remainingRun(lim))
@@ -111,8 +112,9 @@ func runGateSuite(ctx context.Context, a *runGateArgs) (*runGateOut, error) {
 			InFlightAllowanceMs: allowanceMs(deadline), TaskParent: a.taskParent, Candidate: a.candidate,
 			Attempt: a.attempt,
 		}
+		a.clocks.anchorIntent(nxt.CurrentOperation)
 		a.clocks.applyActive(&nxt, a.taskID)
-		launchCtx, cancelLaunch := a.clocks.budgetContext(ctx, lim)
+		launchCtx, cancelLaunch := context.WithTimeout(ctx, deadline)
 		if err := w.Save(nxt); err != nil {
 			cancelLaunch()
 			return nil, err
@@ -208,7 +210,7 @@ func clearCompletedOp(w *state.Writer) error {
 	if snap.CurrentOperation == nil {
 		return nil
 	}
-	if snap.HasUnresolvedExecution() {
+	if snap.CurrentOperation.State != state.OpCompleted || snap.CurrentOperation.Cleanup != state.CleanupConfirmed {
 		return fmt.Errorf("controller: cannot clear unresolved execution")
 	}
 	nxt := snap

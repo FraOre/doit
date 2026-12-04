@@ -119,7 +119,7 @@ func runReviewTurn(ctx context.Context, a *runReviewArgs) (*runReviewOut, error)
 	if err := verifyExeIdentity(exe, snap.Approval.RevSHA256); err != nil {
 		return &runReviewOut{verdict: "blocked", blockReason: shortMsg(err)}, nil
 	}
-	if err := w.CheckLaunchAllowed(); err != nil {
+	if err := a.clocks.checkLaunch(w); err != nil {
 		return nil, err
 	}
 	nxt := w.Snapshot()
@@ -135,8 +135,9 @@ func runReviewTurn(ctx context.Context, a *runReviewArgs) (*runReviewOut, error)
 			nxt.Tasks[i].State = state.TaskReviewing
 		}
 	}
+	a.clocks.anchorIntent(nxt.CurrentOperation)
 	a.clocks.applyActive(&nxt, a.taskID)
-	launchCtx, cancelLaunch := a.clocks.budgetContext(ctx, lim)
+	launchCtx, cancelLaunch := context.WithTimeout(ctx, deadline)
 	defer cancelLaunch()
 	if err := w.Save(nxt); err != nil {
 		return nil, err
@@ -224,7 +225,7 @@ func runReviewTurn(ctx context.Context, a *runReviewArgs) (*runReviewOut, error)
 	if err := finishProcess(w, nxt, result, a.clocks); err != nil {
 		return nil, err
 	}
-	if out.uncertain || !pres.Started {
+	if out.uncertain || !pres.Started || (a.clocks.plan != nil && ctx.Err() != nil) {
 		return out, nil
 	}
 
@@ -331,60 +332,13 @@ func publishApproved(ctx context.Context, w *state.Writer, store *workspace.Stor
 	if clocks.remainingTask(lim) <= 0 || clocks.remainingRun(lim) <= 0 {
 		return blockTask(w, store, taskID, "limit_reached: active budget exhausted before publication", clocks)
 	}
-	if len(gateSeqs) == 0 || len(gateSeqs) != len(task.Verification) || attempt == "" {
-		return fmt.Errorf("controller: publication requires the current attempt and complete ordered gate suite")
-	}
-	var previous uint64
-	for i, seq := range gateSeqs {
-		if seq <= previous || seq >= reviewSeq || !snap.ReferencesResult(seq) {
-			return fmt.Errorf("controller: invalid publication gate sequence")
-		}
-		result, err := state.LoadResult(snap.Approval.StateRoot, snap.RunID, seq)
-		if err != nil {
-			return err
-		}
-		if result.Kind != state.OpVerify || result.TaskID != taskID || result.TaskParent != taskParent ||
-			result.Candidate != candidate || result.Attempt != attempt || !result.Passed || result.Cleanup != state.CleanupConfirmed ||
-			result.Phase != "verify:"+task.Verification[i].Name {
-			return fmt.Errorf("controller: gate evidence does not match the ordered candidate suite")
-		}
-		previous = seq
-	}
-	var reviewCheckSeq uint64
-	for _, v := range snap.ReviewHistory {
-		if v.OpSeq == reviewSeq && v.ResultSeq == reviewSeq && v.TaskID == taskID &&
-			v.Verdict == state.VerdictApproved && v.Candidate == candidate {
-			reviewCheckSeq = v.CheckoutCheckSeq
-			break
-		}
-	}
-	if !snap.ReferencesResult(reviewSeq) || reviewCheckSeq <= reviewSeq || !snap.ReferencesResult(reviewCheckSeq) {
-		return fmt.Errorf("controller: publication requires a referenced approval verdict")
-	}
-	review, err := state.LoadResult(snap.Approval.StateRoot, snap.RunID, reviewSeq)
-	if err != nil {
+	if err := checkPublicationEvidence(snap, task, taskID, candidate, taskParent, gateSeqs, reviewSeq, attempt); err != nil {
 		return err
-	}
-	taskState := snap.Tasks[0]
-	phase := phaseName(taskState.Implementer == "lead")
-	if review.Kind != state.OpReview || review.TaskID != taskID || review.TaskParent != taskParent ||
-		review.Candidate != candidate || review.Attempt != attempt || !review.Passed || review.Cleanup != state.CleanupConfirmed ||
-		review.Phase != phase || review.SessionID == "" || collectImplSessions(snap.Sessions)[review.SessionID] {
-		return fmt.Errorf("controller: review evidence does not prove independent approval of the candidate")
-	}
-	check, err := state.LoadResult(snap.Approval.StateRoot, snap.RunID, reviewCheckSeq)
-	if err != nil {
-		return err
-	}
-	if check.Kind != state.OpGit || check.TaskID != taskID || check.TaskParent != taskParent ||
-		check.Candidate != candidate || check.Attempt != attempt || !check.Passed || check.Cleanup != state.CleanupConfirmed ||
-		check.Phase != "git:review-checkout" {
-		return fmt.Errorf("controller: review checkout evidence does not match the candidate")
 	}
 	if err := verifyExeIdentity(snap.Approval.GitPath, snap.Approval.GitSHA256); err != nil {
 		return blockTask(w, store, taskID, shortMsg(err), clocks)
 	}
-	if err := w.CheckLaunchAllowed(); err != nil {
+	if err := clocks.checkLaunch(w); err != nil {
 		return err
 	}
 	seq := snap.OpSeqHighWater + 1
@@ -396,6 +350,7 @@ func publishApproved(ctx context.Context, w *state.Writer, store *workspace.Stor
 		ExpectedOld: taskParent, ExpectedNew: candidate, Attempt: attempt,
 		InFlightAllowanceMs: allowanceMs(min(clocks.remainingTask(lim), clocks.remainingRun(lim))),
 	}
+	clocks.anchorIntent(nxt.CurrentOperation)
 	clocks.applyActive(&nxt, taskID)
 	if err := w.Save(nxt); err != nil {
 		return err
@@ -459,9 +414,14 @@ func publishApproved(ctx context.Context, w *state.Writer, store *workspace.Stor
 		result.Detail = "approved without changes"
 	}
 	nxt = w.Snapshot()
-	nxt.Tasks[0].State = state.TaskApproved
-	nxt.Tasks[0].Summary = result.Detail
-	nxt.RunStatus = state.RunCompleted
+	published := taskSnapshot(&nxt, taskID)
+	published.State = state.TaskApproved
+	published.Summary = result.Detail
+	if clocks.plan == nil {
+		nxt.RunStatus = state.RunCompleted
+	} else {
+		nxt.ApprovedTip = candidate
+	}
 	result.Attempt = attempt
 	result.GitProcesses = nxt.CurrentOperation.GitProcesses
 	if err := w.StoreResult(result); err != nil {
@@ -472,4 +432,60 @@ func publishApproved(ctx context.Context, w *state.Writer, store *workspace.Stor
 	nxt.CurrentOperation = nil
 	clocks.applyActive(&nxt, taskID)
 	return w.Save(nxt)
+}
+
+// checkPublicationEvidence is shared by initial publication and recovery of
+// an already executed transaction with a durable successful result.
+func checkPublicationEvidence(snap state.Snapshot, task validate.Task, taskID, candidate, taskParent string, gateSeqs []uint64, reviewSeq uint64, attempt string) error {
+	if len(gateSeqs) == 0 || len(gateSeqs) != len(task.Verification) || attempt == "" {
+		return fmt.Errorf("controller: publication requires the current attempt and complete ordered gate suite")
+	}
+	var previous uint64
+	for i, seq := range gateSeqs {
+		if seq <= previous || seq >= reviewSeq || !snap.ReferencesResult(seq) {
+			return fmt.Errorf("controller: invalid publication gate sequence")
+		}
+		result, err := state.LoadResult(snap.Approval.StateRoot, snap.RunID, seq)
+		if err != nil {
+			return err
+		}
+		if result.Kind != state.OpVerify || result.TaskID != taskID || result.TaskParent != taskParent ||
+			result.Candidate != candidate || result.Attempt != attempt || !result.Passed || result.Cleanup != state.CleanupConfirmed ||
+			result.Phase != "verify:"+task.Verification[i].Name {
+			return fmt.Errorf("controller: gate evidence does not match the ordered candidate suite")
+		}
+		previous = seq
+	}
+	var reviewCheckSeq uint64
+	for _, v := range snap.ReviewHistory {
+		if v.OpSeq == reviewSeq && v.ResultSeq == reviewSeq && v.TaskID == taskID &&
+			v.Verdict == state.VerdictApproved && v.Candidate == candidate {
+			reviewCheckSeq = v.CheckoutCheckSeq
+			break
+		}
+	}
+	if !snap.ReferencesResult(reviewSeq) || reviewCheckSeq <= reviewSeq || !snap.ReferencesResult(reviewCheckSeq) {
+		return fmt.Errorf("controller: publication requires a referenced approval verdict")
+	}
+	review, err := state.LoadResult(snap.Approval.StateRoot, snap.RunID, reviewSeq)
+	if err != nil {
+		return err
+	}
+	taskState := *taskSnapshot(&snap, taskID)
+	phase := phaseName(taskState.Implementer == "lead")
+	if review.Kind != state.OpReview || review.TaskID != taskID || review.TaskParent != taskParent ||
+		review.Candidate != candidate || review.Attempt != attempt || !review.Passed || review.Cleanup != state.CleanupConfirmed ||
+		review.Phase != phase || review.SessionID == "" || collectImplSessions(snap.Sessions)[review.SessionID] {
+		return fmt.Errorf("controller: review evidence does not prove independent approval of the candidate")
+	}
+	check, err := state.LoadResult(snap.Approval.StateRoot, snap.RunID, reviewCheckSeq)
+	if err != nil {
+		return err
+	}
+	if check.Kind != state.OpGit || check.TaskID != taskID || check.TaskParent != taskParent ||
+		check.Candidate != candidate || check.Attempt != attempt || !check.Passed || check.Cleanup != state.CleanupConfirmed ||
+		check.Phase != "git:review-checkout" {
+		return fmt.Errorf("controller: review checkout evidence does not match the candidate")
+	}
+	return nil
 }

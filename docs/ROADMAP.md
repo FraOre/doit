@@ -22,7 +22,25 @@ its work.
 
 Tasks MVP-01 through MVP-06.
 
-## Milestone 2 — Connect and validate the native CLIs
+## Milestone 2 — Schedule bounded concurrent simulated runs
+
+Extend the workflow to dependency-ordered plans using deterministic fake
+multi-task tests before enabling native concurrency. Default
+`limits.concurrent_developers` to 1 (fully sequential). Higher values permit
+bounded independent developer work; a single lead slot is shared by review
+and lead implementation, and may overlap a review with an independent
+developer. Serialize Git/CAS integration and mandatory verification in one
+lane held through corrections, and serialize orchestrator-owned worktree and
+workspace Git mutations. Seal against remembered approved parents,
+integrate cleanly into the newest approved tip with a new anchor, and verify
+and review that exact candidate. Preserve conflict work while blocking its
+task and dependents; root integrity or cleanup faults hold the run. The
+controller persists multiple sequence-addressed operations and reconciles
+confirmed results after interruption. Native adapters follow this milestone.
+
+Task MVP-07.
+
+## Milestone 3 — Connect and validate the native CLIs
 
 Implement Codex and OpenCode adapters against the documented baseline,
 using capability checks and strict native protocol validation. Exercise
@@ -33,18 +51,16 @@ a fixed invocation budget.
 
 Tasks MVP-10 through MVP-12.
 
-## Milestone 3 — Schedule multiple tasks and recover interrupted work
+## Milestone 4 — Recover and control unattended runs
 
-Extend the workflow to dependency-ordered plans. Preserve approved
-checkpoints and blocked work while independent tasks continue when safe.
-Add pause, resume, stop and conservative reconciliation. Verify that
-pauses preserve active execution budgets and uncertain process cleanup
-stops further agents. Enable the public unattended native path after the
-workspace and recovery safety tests pass.
+Expose resume, pause, and stop with conservative operator reconciliation and
+generation-bound requests. Verify that pauses preserve active execution
+budgets and uncertain cleanup stops further launches. Enable the public
+unattended native path after the workspace and recovery safety tests pass.
 
-Tasks MVP-07 through MVP-09.
+Tasks MVP-08 and MVP-09.
 
-## Milestone 4 — Account for usage, report outcomes and validate release
+## Milestone 5 — Account for usage, report outcomes and validate release
 
 Enforce role budgets, expose usage coverage and report active and elapsed
 time without inference. Run deterministic failure scenarios and build on
@@ -55,7 +71,7 @@ Tasks MVP-13 through MVP-15.
 
 ## Version 0.1.0 and dogfooding
 
-The first MVP release targets all four milestones. The
+The first MVP release targets all five milestones. The
 [implementation plan](IMPLEMENTATION_PLAN.md) defines task dependencies,
 tests and exit gates.
 

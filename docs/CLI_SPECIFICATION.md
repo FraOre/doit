@@ -4,7 +4,8 @@ The CLI operates on a local Git repository on macOS or Linux. The initial
 release checks native capabilities against the experimentally verified baseline
 in [Agent protocol](AGENT_PROTOCOL.md). A run owns a private Git store, state and
 local checkpoints. Run start and resume are foreground commands suitable for a
-user-managed terminal multiplexer.
+user-managed terminal multiplexer. Multi-task scheduling and concurrency follow
+[ADR 0004](adr/0004-bounded-dag-scheduling-and-integration.md).
 
 ## Commands
 
@@ -27,12 +28,12 @@ doit help [COMMAND]
 | `init` | Create a private config template at the explicit path or `doit.local.json` in the source root. Refuse an existing file. Warn if its location is tracked or unignored before writing there. |
 | `validate` | Strictly validate inputs, resolve tool paths and the source commit, run read-only Git compatibility checks, and print approval inputs and digest. Zero inference and no workspace creation. |
 | `start` | Revalidate inputs against the supplied digest, acquire the writer lock, durably create the run, print its ID, then start execution. Check required native capabilities before the first paid launch and warn on unknown versions. Print the result and approved ref on return. |
-| `status` | Read a consistent state snapshot with run status, active phase, blocked and waiting reasons and approved tip. An inactive writer with a persisted running state is reported as interrupted. |
+| `status` | Read a consistent state snapshot with run status, active tasks/phases, blocked and waiting reasons and approved tip. An inactive writer with a persisted running state is reported as interrupted. |
 | `logs` | Read and optionally follow normalized events. Stop following when the writer goes away or the run quiesces. `--task` filters task events. An interrupted partial last log record is skipped and reported. |
 | `pause` | Request a pause at the next durable phase boundary. While a verification command, tool or agent is active, its configured deadline still applies. A successful command means the request was queued. Use status to see when it takes effect. |
 | `resume` | Reload the approved inputs and continue a paused or interrupted run after reconciliation. Refuse active, completed, failed or stopped runs. Recovery flag behavior is defined below. |
-| `stop` | For an active run, request cancellation of the current managed phase and transition to stopped after cleanup. For a quiescent paused or created run with known safe state, lock and record stopped locally. If effects are uncertain, record a stop request but retain the hold until the operator reconciles it. |
-| `report` | Render run and per-task outcomes, gate results, review findings, technical decisions, active and elapsed time, usage and checkpoint information from durable data. |
+| `stop` | For an active run, request cancellation of every active managed phase and transition to stopped after all cleanup is confirmed. For a quiescent paused or created run with known safe state, lock and record stopped locally. If effects are uncertain, record a stop request but retain the hold until the operator reconciles it. |
+| `report` | Render run and per-task outcomes, gate results, review findings, technical decisions, active and elapsed time, usage and checkpoint information from durable data. Concurrent work contributes once to run active and elapsed time. |
 
 `--repo` defaults to the working directory. Resolve its canonical Git root.
 `--base` defaults to the current checked-out commit. Resolve the supplied
@@ -100,6 +101,7 @@ state. The canonical native home/store selectors are checked across resume.
     "env": {}
   },
   "limits": {
+    "concurrent_developers": 1,
     "development_attempts": 3,
     "technical_lead_corrections": 2,
     "review_cycles": 2,
@@ -141,6 +143,11 @@ state. The canonical native home/store selectors are checked across resume.
   child only. `env` is for nonsecret literals. Existing native login or
   explicit environment inheritance provides secret values. Agent environment
   changes never reach Git helpers, verification or the other role.
+- `concurrent_developers` defaults to 1 and accepts integers from 1 to 64;
+  1 makes task execution fully sequential. Higher approved values bound
+  independent developer tasks. The technical lead has one slot shared by
+  review and lead implementation. A review may overlap a developer on an
+  independent task.
 - Durations use positive Go duration strings. Limit active task and run
   duration to 24 hours and seven days, respectively. An agent or gate
   subprocess uses the shortest applicable phase, command, and remaining
@@ -151,6 +158,11 @@ state. The canonical native home/store selectors are checked across resume.
   limits or null. Unknown/duplicate keys, trailing content, wrong JSON types,
   invalid UTF-8 and unexpected nulls are errors. Maximum config size is
   256 KiB. CLI options select inputs and do not silently override run limits.
+
+On reaching the durable evidence bound, the controller finishes owned
+operations, records the hold, and pauses before a new launch. A clean
+three-way integration requires the approved Git executable to support
+`merge-tree --write-tree`.
 
 ### MVP-06 correction limits
 
@@ -190,6 +202,9 @@ cancellation and a recoverable pause when cleanup is established.
 has resolved possible child processes and external effects. Retry uses only
 the remaining limits and restarts the task at a safe gate. Block preserves its
 workspace and allows independent work if there is no shared integrity fault.
+A recovery pass reconciles all sequence-addressed operations in order; an
+unresolved shared process or Git/state integrity fault retains the run-wide
+launch fence.
 A queued stop takes precedence. Recovery can record stopped without reopening
 the original config and executables when the operator has reconciled child
 processes and the local state can be read safely. A missing native session
@@ -217,13 +232,17 @@ operation sequence. Keep stdout machine-readable in JSON mode.
 | Output | Core JSON fields in addition to `version` |
 | --- | --- |
 | `validate` | `approval_digest`, `plan_sha256`, `config_sha256`, `base_commit`, `task_order` |
-| `status` | `run_id`, `status`, `active_task`, `phase`, `reason_code`, `approved_commit`, `tasks` |
+| `status` | `run_id`, `status`, `active_tasks`, `reason_code`, `approved_commit`, `tasks` |
 | `logs` | One JSON record per line with `seq`, `time`, `run_id`, `task_id`, `operation_id`, `kind`, `reason_code` and bounded `detail`. |
-| `report` | Status fields plus `base_commit`, `private_git_path`, `approved_ref`, `as_of`, `active_ms`, `elapsed_ms`, `active_process_ms` and role-keyed `usage`. Its task entries include gate and review histories, decisions, workspace path and checkpoint ID. |
+| `report` | Status fields plus `base_commit`, `private_git_path`, `approved_ref`, `as_of`, `active_ms`, `elapsed_ms`, `active_process_ms` and role-keyed `usage`. Its task entries include gate and review histories, decisions, workspace path, remembered parent, integrated checkpoint ID, active duration and shared-resource wait reason. |
 
-`active_ms` is measured active controller time through the durable
-snapshot. `elapsed_ms` includes pauses and runs from workflow start to
-completion, stop, failure, or the `as_of` time for a nonterminal run.
+`active_ms` is measured active controller wall time through the durable
+snapshot, counted once even when operations overlap. Per-task active duration
+counts its own working phases and excludes waits for shared lead or
+integration resources. `active_process_ms` sums managed process durations and
+can exceed `active_ms` when work overlaps. `elapsed_ms` includes pauses and
+runs from workflow start to completion, stop, failure, or the `as_of` time for
+a nonterminal run.
 Use one UTC clock sample per nonterminal report. Apply the same definitions
 to tasks from first activation and use null for timing on tasks that have
 never started. When recovery has incomplete active timing, set

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -14,6 +15,28 @@ import (
 	"testing"
 	"time"
 )
+
+// TestProcessGroupSignalHelper is launched as a child by the lifecycle test.
+// Its marker is written only after signal.Notify has subscribed to SIGTERM.
+func TestProcessGroupSignalHelper(t *testing.T) {
+	if os.Getenv("DOIT_PROCESS_SIGNAL_HELPER") != "1" {
+		return
+	}
+	_ = syscall.Close(1)
+	_ = syscall.Close(2)
+	term := make(chan os.Signal, 1)
+	signal.Notify(term, syscall.SIGTERM)
+	dir := os.Getenv("DOIT_PROCESS_SIGNAL_DIR")
+	if err := os.WriteFile(filepath.Join(dir, "ready"), []byte("ready\n"), 0o600); err != nil {
+		os.Exit(3)
+	}
+	<-term
+	time.Sleep(400 * time.Millisecond)
+	if err := os.WriteFile(filepath.Join(dir, "clean"), []byte("cleaned\n"), 0o600); err != nil {
+		os.Exit(4)
+	}
+	os.Exit(0)
+}
 
 func writeScript(t *testing.T, name, body string) string {
 	t.Helper()
@@ -265,10 +288,8 @@ func TestProcessGroupLifecycle(t *testing.T) {
 		// The leader closes stdio at once, so the drain completes
 		// immediately, then handles TERM with a 400ms cleanup that
 		// records itself. Cutting the grace short would KILL the
-		// handler mid-cleanup. The ready marker proves the trap is
-		// installed before cancellation is triggered, so TERM cannot
-		// arrive before the handler exists.
-		script := writeScript(t, "grace.sh", "#!/bin/sh\nexec 1>&- 2>&-\ntrap 'sleep 0.4; echo cleaned > \"$1/clean\"; exit 0' TERM\necho ready > \"$1/ready\"\nsleep 30\n")
+		// handler mid-cleanup. The Go helper closes its streams and
+		// signals readiness only after subscribing to TERM.
 		r := New()
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -279,13 +300,15 @@ func TestProcessGroupLifecycle(t *testing.T) {
 		done := make(chan runOut, 1)
 		go func() {
 			res, err := r.Run(ctx, Spec{
-				Path: script, Args: []string{dir}, Dir: dir,
-				Env: testEnv(t, nil, nil),
+				Path: os.Args[0], Args: []string{"-test.run=^TestProcessGroupSignalHelper$"}, Dir: dir,
+				Env: testEnv(t, nil, map[string]string{
+					"DOIT_PROCESS_SIGNAL_HELPER": "1", "DOIT_PROCESS_SIGNAL_DIR": dir,
+					"GORACE": "atexit_sleep_ms=0",
+				}),
 			})
 			done <- runOut{res: res, err: err}
 		}()
-		// Synchronize on confirmed trap installation: the script
-		// creates the marker only after installing TERM handling.
+		// Synchronize on confirmed TERM subscription via the ready marker.
 		waitFor(t, 10*time.Second, func() bool {
 			b, err := os.ReadFile(filepath.Join(dir, "ready"))
 			return err == nil && string(b) == "ready\n"
@@ -1019,5 +1042,21 @@ func TestStdinPipeFileInheritedOnce(t *testing.T) {
 	})
 	if err != nil || !result.SafeHandoff() || result.ExitCode != 0 {
 		t.Fatalf("child descriptor check failed: result=%+v err=%v\n%s%s", result, err, result.Stdout, result.Stderr)
+	}
+}
+
+func TestStartGuardDeniesSpawn(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "started")
+	script := writeScript(t, "guarded.sh", "#!/bin/sh\n: > \"$1\"\n")
+	res, err := New().Run(t.Context(), Spec{
+		Path: script, Args: []string{marker}, Dir: dir, Env: testEnv(t, nil, nil),
+		StartGuard: func(func() error) error { return errors.New("launch fenced") },
+	})
+	if err != nil || res.Started || !strings.Contains(res.LaunchError, "launch fenced") {
+		t.Fatalf("guarded launch = %+v, %v", res, err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("denied invocation created a process marker: %v", err)
 	}
 }

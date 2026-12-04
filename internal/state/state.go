@@ -12,7 +12,8 @@
 //
 // Each run keeps one versioned JSON snapshot with a monotonic revision,
 // the controller generation, immutable approval inputs, reservations,
-// timing evidence and the current operation intent. Operation results are
+// timing evidence, one foreground operation and sorted background operation
+// intents. Operation results are
 // stored as immutable owner-only artifacts keyed by operation sequence;
 // a snapshot may reference only installed artifacts, and an unreferenced
 // artifact can never authorize a transition.
@@ -247,7 +248,16 @@ type TaskState struct {
 	// Candidate is the latest sealed candidate commit for the task.
 	Candidate string `json:"candidate,omitempty"`
 	// TaskParent is the approved tip the current candidate was sealed from.
-	TaskParent string `json:"task_parent,omitempty"`
+	TaskParent         string   `json:"task_parent,omitempty"`
+	WorktreeParent     string   `json:"worktree_parent,omitempty"`
+	UncertainBudgetMs  int64    `json:"uncertain_budget_ms,omitempty"`
+	Attempt            string   `json:"attempt,omitempty"`
+	WorktreeGeneration string   `json:"worktree_generation,omitempty"`
+	GateOpSeqs         []uint64 `json:"gate_op_seqs,omitempty"`
+	ReviewOpSeq        uint64   `json:"review_op_seq,omitempty"`
+	HandoffResultSeq   uint64   `json:"handoff_result_seq,omitempty"`
+	GateFailure        string   `json:"gate_failure,omitempty"`
+	ReviewHead         string   `json:"review_head,omitempty"`
 }
 
 // Reservations is the durable paid-work ledger. A paid spawn reserves its
@@ -309,30 +319,32 @@ type GitProcess struct {
 // Operation is the persisted intent for one agent, verification or Git step.
 // Gate, review and publication bindings preserve the fields needed for publication.
 type Operation struct {
-	Seq                 uint64       `json:"seq"`
-	Kind                string       `json:"kind"`
-	TaskID              string       `json:"task_id,omitempty"`
-	Role                string       `json:"role,omitempty"`
-	Paid                bool         `json:"paid"`
-	ReservedInvocation  bool         `json:"reserved_invocation,omitempty"`
-	ReservedAttempt     bool         `json:"reserved_attempt,omitempty"`
-	ReservedLead        bool         `json:"reserved_lead_correction,omitempty"`
-	ReservedCycle       bool         `json:"reserved_cycle,omitempty"`
-	InFlightAllowanceMs int64        `json:"in_flight_allowance_ms"`
-	PID                 int          `json:"pid,omitempty"`
-	PGID                int          `json:"pgid,omitempty"`
-	SessionID           string       `json:"session_id,omitempty"`
-	GitProcesses        []GitProcess `json:"git_processes,omitempty"`
-	TaskParent          string       `json:"task_parent,omitempty"`
-	Candidate           string       `json:"candidate,omitempty"`
-	GateOpSeqs          []uint64     `json:"gate_op_seqs,omitempty"`
-	ReviewOpSeq         *uint64      `json:"review_op_seq,omitempty"`
-	ExpectedOld         string       `json:"expected_old,omitempty"`
-	ExpectedNew         string       `json:"expected_new,omitempty"`
-	Attempt             string       `json:"attempt,omitempty"`
-	State               string       `json:"state"`
-	Cleanup             string       `json:"cleanup,omitempty"`
-	CleanupDetail       string       `json:"cleanup_detail,omitempty"`
+	Seq                  uint64       `json:"seq"`
+	Kind                 string       `json:"kind"`
+	TaskID               string       `json:"task_id,omitempty"`
+	Role                 string       `json:"role,omitempty"`
+	Paid                 bool         `json:"paid"`
+	ReservedInvocation   bool         `json:"reserved_invocation,omitempty"`
+	ReservedAttempt      bool         `json:"reserved_attempt,omitempty"`
+	ReservedLead         bool         `json:"reserved_lead_correction,omitempty"`
+	ReservedCycle        bool         `json:"reserved_cycle,omitempty"`
+	InFlightAllowanceMs  int64        `json:"in_flight_allowance_ms"`
+	RunActiveAtIntentMs  int64        `json:"run_active_at_intent_ms,omitempty"`
+	TaskActiveAtIntentMs int64        `json:"task_active_at_intent_ms,omitempty"`
+	PID                  int          `json:"pid,omitempty"`
+	PGID                 int          `json:"pgid,omitempty"`
+	SessionID            string       `json:"session_id,omitempty"`
+	GitProcesses         []GitProcess `json:"git_processes,omitempty"`
+	TaskParent           string       `json:"task_parent,omitempty"`
+	Candidate            string       `json:"candidate,omitempty"`
+	GateOpSeqs           []uint64     `json:"gate_op_seqs,omitempty"`
+	ReviewOpSeq          *uint64      `json:"review_op_seq,omitempty"`
+	ExpectedOld          string       `json:"expected_old,omitempty"`
+	ExpectedNew          string       `json:"expected_new,omitempty"`
+	Attempt              string       `json:"attempt,omitempty"`
+	State                string       `json:"state"`
+	Cleanup              string       `json:"cleanup,omitempty"`
+	CleanupDetail        string       `json:"cleanup_detail,omitempty"`
 }
 
 // Snapshot is one versioned run record. Revision increases by one per
@@ -340,26 +352,30 @@ type Operation struct {
 // the monotonic per-run operation sequence mark maintained by Save: a new
 // intent must take a sequence above it, and Save stamps it.
 type Snapshot struct {
-	Version             int                  `json:"version"`
-	RunID               string               `json:"run_id"`
-	Revision            uint64               `json:"revision"`
-	Generation          uint64               `json:"generation"`
-	OpSeqHighWater      uint64               `json:"op_seq_high_water"`
-	CreatedAt           string               `json:"created_at"`
-	UpdatedAt           string               `json:"updated_at"`
-	Approval            Approval             `json:"approval"`
-	RunStatus           string               `json:"run_status"`
-	RunActiveMs         int64                `json:"run_active_ms"`
-	RunActiveIncomplete bool                 `json:"run_active_incomplete"`
-	UncertainBudgetMs   int64                `json:"uncertain_budget_ms"`
-	Tasks               []TaskState          `json:"tasks"`
-	Sessions            map[string]string    `json:"sessions"`
-	Reservations        Reservations         `json:"reservations"`
-	Usage               map[string]RoleUsage `json:"usage"`
-	GateHistory         []GateEvidence       `json:"gate_history"`
-	ReviewHistory       []VerdictEvidence    `json:"review_history"`
-	ResultRefs          []uint64             `json:"result_refs"`
-	CurrentOperation    *Operation           `json:"current_operation"`
+	Version              int                  `json:"version"`
+	RunID                string               `json:"run_id"`
+	Revision             uint64               `json:"revision"`
+	Generation           uint64               `json:"generation"`
+	OpSeqHighWater       uint64               `json:"op_seq_high_water"`
+	RecoveryAccountedSeq uint64               `json:"recovery_accounted_seq,omitempty"`
+	CreatedAt            string               `json:"created_at"`
+	UpdatedAt            string               `json:"updated_at"`
+	Approval             Approval             `json:"approval"`
+	RunStatus            string               `json:"run_status"`
+	RunActiveMs          int64                `json:"run_active_ms"`
+	RunActiveIncomplete  bool                 `json:"run_active_incomplete"`
+	UncertainBudgetMs    int64                `json:"uncertain_budget_ms"`
+	Tasks                []TaskState          `json:"tasks"`
+	Sessions             map[string]string    `json:"sessions"`
+	Reservations         Reservations         `json:"reservations"`
+	Usage                map[string]RoleUsage `json:"usage"`
+	GateHistory          []GateEvidence       `json:"gate_history"`
+	ReviewHistory        []VerdictEvidence    `json:"review_history"`
+	ResultRefs           []uint64             `json:"result_refs"`
+	CurrentOperation     *Operation           `json:"current_operation"`
+	Operations           []*Operation         `json:"operations,omitempty"`
+	ApprovedTip          string               `json:"approved_tip,omitempty"`
+	StopReason           string               `json:"stop_reason,omitempty"`
 }
 
 // Result is one bounded normalized operation outcome stored as an
@@ -396,14 +412,35 @@ type Result struct {
 }
 
 // HasUnresolvedExecution reports whether the snapshot fences new work: any
-// current operation that has not completed with confirmed cleanup blocks
+// outstanding operation that has not completed with confirmed cleanup blocks
 // launches until its outcome is recorded and reconciled.
 func (s Snapshot) HasUnresolvedExecution() bool {
-	op := s.CurrentOperation
-	if op == nil {
-		return false
+	for _, op := range s.allOperations() {
+		if op != nil && !(op.State == OpCompleted && op.Cleanup == CleanupConfirmed) {
+			return true
+		}
 	}
-	return !(op.State == OpCompleted && op.Cleanup == CleanupConfirmed)
+	return false
+}
+
+func (s Snapshot) allOperations() []*Operation {
+	ops := append([]*Operation(nil), s.Operations...)
+	if s.CurrentOperation != nil {
+		ops = append(ops, s.CurrentOperation)
+	}
+	return ops
+}
+
+func (s Snapshot) operation(seq uint64) *Operation {
+	if s.CurrentOperation != nil && s.CurrentOperation.Seq == seq {
+		return s.CurrentOperation
+	}
+	for _, op := range s.Operations {
+		if op != nil && op.Seq == seq {
+			return op
+		}
+	}
+	return nil
 }
 
 // ReferencesResult reports whether the snapshot references the result
@@ -640,6 +677,9 @@ func validateApproval(a Approval) error {
 	if len(a.Config.Reviewer.Argv) == 0 || strings.TrimSpace(a.Config.Reviewer.Model) == "" {
 		return fmt.Errorf("state: approval reviewer config is incomplete")
 	}
+	if v := a.Config.Limits.ConcurrentDevelopers; v < 0 || v > validate.MaxConcurrentDevelopers {
+		return fmt.Errorf("state: approval concurrent_developers is out of range")
+	}
 	// MVP-06 additions: allow zero as legacy (pre-MVP-06 snapshots) while
 	// requiring in-range values when present.
 	if v := a.Config.Limits.TechnicalLeadCorrections; v != 0 && (v < 1 || v > 100) {
@@ -721,6 +761,12 @@ func validateOperation(op *Operation) error {
 	}
 	if op.InFlightAllowanceMs < 0 || op.InFlightAllowanceMs > maxTimeoutMs {
 		return fmt.Errorf("state: operation in_flight_allowance_ms is out of range")
+	}
+	if op.RunActiveAtIntentMs < 0 || op.RunActiveAtIntentMs > maxTimeoutMs {
+		return fmt.Errorf("state: operation run_active_at_intent_ms is out of range")
+	}
+	if op.TaskActiveAtIntentMs < 0 || op.TaskActiveAtIntentMs > maxTimeoutMs {
+		return fmt.Errorf("state: operation task_active_at_intent_ms is out of range")
 	}
 	if op.PID < 0 || op.PGID < 0 {
 		return fmt.Errorf("state: operation PID/PGID must not be negative")
@@ -894,12 +940,14 @@ func validateResult(r Result) error {
 
 var snapshotFields = map[string]bool{
 	"version": true, "run_id": true, "revision": true, "generation": true,
-	"op_seq_high_water": true,
-	"created_at":        true, "updated_at": true, "approval": true, "run_status": true,
+	"op_seq_high_water":      true,
+	"recovery_accounted_seq": true,
+	"created_at":             true, "updated_at": true, "approval": true, "run_status": true,
 	"run_active_ms": true, "run_active_incomplete": true, "uncertain_budget_ms": true,
 	"tasks": true, "sessions": true, "reservations": true, "usage": true,
 	"gate_history": true, "review_history": true, "result_refs": true,
 	"current_operation": true,
+	"operations":        true, "approved_tip": true, "stop_reason": true,
 }
 
 var resultFields = map[string]bool{
@@ -950,6 +998,77 @@ func validateSnapshot(s Snapshot) error {
 	if s.CurrentOperation != nil && s.CurrentOperation.Seq > s.OpSeqHighWater {
 		return fmt.Errorf("state: operation seq exceeds high-water mark")
 	}
+	if s.RecoveryAccountedSeq > s.OpSeqHighWater {
+		return fmt.Errorf("state: recovery_accounted_seq exceeds operation high-water mark")
+	}
+	if len(s.Operations) > maxGitProcesses {
+		return fmt.Errorf("state: outstanding operations exceed %d", maxGitProcesses)
+	}
+	lastSeq := uint64(0)
+	seenOps := map[uint64]bool{}
+	if s.CurrentOperation != nil {
+		seenOps[s.CurrentOperation.Seq] = true
+	}
+	seenTasksBySeq := map[string]bool{}
+	for i, op := range s.Operations {
+		if op == nil {
+			return fmt.Errorf("state: operations[%d] is null", i)
+		}
+		if op.Seq > s.OpSeqHighWater || op.Seq == 0 {
+			return fmt.Errorf("state: operation seq exceeds high-water mark")
+		}
+		if i > 0 && op.Seq <= lastSeq {
+			return fmt.Errorf("state: operations must be sorted by sequence")
+		}
+		lastSeq = op.Seq
+		if seenOps[op.Seq] {
+			return fmt.Errorf("state: duplicate operation seq %d", op.Seq)
+		}
+		seenOps[op.Seq] = true
+		if err := validateOperation(op); err != nil {
+			return err
+		}
+	}
+	for _, op := range s.allOperations() {
+		if op != nil && op.TaskID != "" {
+			key := fmt.Sprintf("%d:%s", op.Seq, op.TaskID)
+			if seenTasksBySeq[key] {
+				return fmt.Errorf("state: duplicate operation task")
+			}
+			seenTasksBySeq[key] = true
+		}
+	}
+	foregroundGitPublish := 0
+	for _, op := range s.allOperations() {
+		if op != nil && (op.Kind == OpGit || op.Kind == OpPublish) && !(op.State == OpCompleted && op.Cleanup == CleanupConfirmed) {
+			foregroundGitPublish++
+		}
+	}
+	if foregroundGitPublish > 1 {
+		return fmt.Errorf("state: only one unresolved Git or publish operation may run at a time")
+	}
+	paidReviewers := 0
+	for _, op := range s.allOperations() {
+		if op != nil && op.Paid && op.Role == RoleReviewer && !(op.State == OpCompleted && op.Cleanup == CleanupConfirmed) {
+			paidReviewers++
+		}
+	}
+	if paidReviewers > 1 {
+		return fmt.Errorf("state: only one unresolved paid reviewer operation may be outstanding")
+	}
+	for _, op := range s.Operations {
+		if op != nil && (!op.Paid || op.Role != RoleDeveloper || op.Kind != OpDevelop || !op.ReservedAttempt || op.ReservedLead || op.ReservedCycle) {
+			return fmt.Errorf("state: background operation %d must be an ordinary paid developer operation", op.Seq)
+		}
+	}
+	if s.ApprovedTip != "" {
+		if err := checkHex(s.ApprovedTip, "approved_tip", true); err != nil {
+			return err
+		}
+	}
+	if err := checkText(s.StopReason, "stop_reason", maxCleanupDetail); err != nil {
+		return err
+	}
 	if err := checkTimestamp(s.CreatedAt, "snapshot created_at"); err != nil {
 		return err
 	}
@@ -991,6 +1110,39 @@ func validateSnapshot(s Snapshot) error {
 		if t.ActiveMs < 0 || t.ActiveMs > maxTimeoutMs {
 			return fmt.Errorf("state: task %q active_ms is out of range", t.ID)
 		}
+		if t.UncertainBudgetMs < 0 || t.UncertainBudgetMs > maxTimeoutMs {
+			return fmt.Errorf("state: task %q uncertain_budget_ms is out of range", t.ID)
+		}
+		if len(t.GateOpSeqs) > maxGateOps {
+			return fmt.Errorf("state: task %q gate_op_seqs exceed %d", t.ID, maxGateOps)
+		}
+		seenGateSeqs := map[uint64]bool{}
+		for i, seq := range t.GateOpSeqs {
+			if seq == 0 || seenGateSeqs[seq] {
+				return fmt.Errorf("state: task %q gate_op_seqs[%d] is invalid", t.ID, i)
+			}
+			seenGateSeqs[seq] = true
+		}
+		if t.Attempt != "" {
+			if err := checkText(t.Attempt, "task attempt", maxSessionID); err != nil {
+				return err
+			}
+		}
+		if t.WorktreeGeneration != "" {
+			if err := checkText(t.WorktreeGeneration, "worktree generation", 256); err != nil {
+				return err
+			}
+		}
+		if t.GateFailure != "" {
+			if err := checkText(t.GateFailure, "gate failure", maxSummaryLen); err != nil {
+				return err
+			}
+		}
+		if t.ReviewHead != "" {
+			if err := checkHex(t.ReviewHead, "review head", true); err != nil {
+				return err
+			}
+		}
 		if t.WorkspacePath != "" {
 			if err := checkAbsPath(t.WorkspacePath, fmt.Sprintf("task %q workspace_path", t.ID)); err != nil {
 				return err
@@ -1014,6 +1166,11 @@ func validateSnapshot(s Snapshot) error {
 		}
 		if t.TaskParent != "" {
 			if err := checkHex(t.TaskParent, fmt.Sprintf("task %q task_parent", t.ID), true); err != nil {
+				return err
+			}
+		}
+		if t.WorktreeParent != "" {
+			if err := checkHex(t.WorktreeParent, fmt.Sprintf("task %q worktree_parent", t.ID), true); err != nil {
 				return err
 			}
 		}
@@ -1138,12 +1295,14 @@ func validateSnapshot(s Snapshot) error {
 			return fmt.Errorf("state: review_history[%d] has an invalid checkout result reference", i)
 		}
 	}
-	if s.CurrentOperation != nil {
-		if err := validateOperation(s.CurrentOperation); err != nil {
-			return err
-		}
-		if s.CurrentOperation.State == OpCompleted && !refSet[s.CurrentOperation.Seq] {
-			return fmt.Errorf("state: completed operation %d requires its result artifact", s.CurrentOperation.Seq)
+	for _, op := range s.allOperations() {
+		if op != nil {
+			if err := validateOperation(op); err != nil {
+				return err
+			}
+			if op.State == OpCompleted && !refSet[op.Seq] {
+				return fmt.Errorf("state: completed operation %d requires its result artifact", op.Seq)
+			}
 		}
 	}
 	return nil

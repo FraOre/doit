@@ -62,6 +62,8 @@ type StartOptions struct {
 	ParentEnv  []string
 	Developer  *FakeDeveloper
 	Reviewer   *FakeReviewer
+	Developers map[string]*FakeDeveloper
+	Reviewers  map[string]*FakeReviewer
 }
 
 func sessionKey(role, taskID string) string {
@@ -452,6 +454,9 @@ func reviewCapacity(snap state.Snapshot, lim validate.Limits, taskID string, inv
 }
 
 func blockTask(w *state.Writer, store *workspace.Store, taskID, reason string, clocks *activeClocks) error {
+	if clocks.plan != nil {
+		return clocks.plan.block(taskID, reason)
+	}
 	if store != nil {
 		expected := candidateParentOf(w, taskID)
 		if err := store.CheckApprovedTip(expected); err != nil {
@@ -469,6 +474,10 @@ func holdApprovedTip(w *state.Writer, taskID, expected string, cause error, cloc
 }
 
 func pauseTask(w *state.Writer, taskID, reason string, clocks *activeClocks) error {
+	if clocks.plan != nil {
+		clocks.plan.hold = reason
+		return nil
+	}
 	return saveStop(w, taskID, reason, state.RunPaused, clocks)
 }
 
@@ -489,6 +498,10 @@ func saveStop(w *state.Writer, taskID, reason, runStatus string, clocks *activeC
 }
 
 func integrityHold(w *state.Writer, taskID, reason string, clocks *activeClocks) error {
+	if clocks.plan != nil {
+		clocks.plan.integrityHold(reason)
+		return nil
+	}
 	if !w.Snapshot().HasUnresolvedExecution() {
 		return fmt.Errorf("controller: missing durable intent for integrity hold: %s", reason)
 	}
@@ -507,6 +520,7 @@ type runImplArgs struct {
 	dev             *FakeDeveloper
 	lastHandoff     Handoff
 	lastGateFailure string
+	generation      string
 	clocks          *activeClocks
 }
 
@@ -520,120 +534,170 @@ type runImplOut struct {
 	launchFailed bool
 	diagnostics  string
 	uncertain    bool
+	pauseReason  string
+}
+
+type implementationProcess struct {
+	seq                     uint64
+	role, key, phase, model string
+	resumeID, parent        string
+	deadline                time.Duration
+	ctx                     context.Context
+	cancel                  context.CancelFunc
+	spec                    process.Spec
 }
 
 func runImplementationTurn(ctx context.Context, a *runImplArgs) (*runImplOut, error) {
+	invocation, out, err := prepareImplementation(ctx, a, false)
+	if invocation == nil {
+		return out, err
+	}
+	defer invocation.cancel()
+	start := time.Now()
+	pres, runErr, startErr := runManaged(invocation.ctx, a.w, a.runner, invocation.spec)
+	if startErr != nil {
+		return nil, startErr
+	}
+	out, err = settleImplementation(a, invocation, pres, runErr, time.Since(start).Milliseconds())
+	if err != nil || !out.record.Passed {
+		return out, err
+	}
+	return sealImplementation(ctx, a, invocation.seq, invocation.parent, out)
+}
+
+func prepareImplementation(ctx context.Context, a *runImplArgs, background bool) (*implementationProcess, *runImplOut, error) {
 	w := a.w
 	snap := w.Snapshot()
 	lim := approvalLimits(snap)
 	knownParent := candidateParentOf(w, a.taskID)
-	devPath := a.store.DevPath(a.taskID)
+	devPath := a.store.DevPathAt(a.taskID, a.generation)
 	role, key, policy := state.RoleDeveloper, devSessionKey(a.taskID), snap.Approval.Config.Sessions.Developer
 	cfg, exe, hash := snap.Approval.Config.Developer, snap.Approval.DevPath, snap.Approval.DevSHA256
 	if a.implementer == "lead" {
 		role, key, policy = state.RoleReviewer, leadSessionKey(a.taskID), snap.Approval.Config.Sessions.LeadImplementation
 		cfg, exe, hash = snap.Approval.Config.Reviewer, snap.Approval.RevPath, snap.Approval.RevSHA256
 	}
-	phase := phaseFor(a.implementer)
 	if err := verifyExeIdentity(snap.Approval.GitPath, snap.Approval.GitSHA256); err != nil {
-		return &runImplOut{blocked: true, blockReason: shortMsg(err)}, nil
+		return nil, &runImplOut{blocked: true, blockReason: shortMsg(err)}, nil
 	}
 	checkSeq, err := runGitIntent(w, a.taskID, knownParent, "", "", a.clocks)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	checkStart := time.Now()
 	workCtx, cancelWork, git := a.clocks.gitContext(ctx, w, lim)
-	err = a.store.CheckDev(workCtx, a.taskID, knownParent, a.parentEnv)
+	if a.clocks.plan == nil {
+		err = a.store.CheckDev(workCtx, a.taskID, knownParent, a.parentEnv)
+	} else {
+		err = a.store.CheckDevAt(workCtx, a.taskID, a.generation, knownParent, a.parentEnv)
+	}
 	workExpired := workCtx.Err() != nil
 	cancelWork()
 	if git.err != nil {
-		return nil, git.err
+		return nil, nil, git.err
 	}
 	if errors.Is(err, workspace.ErrApprovedTipChanged) {
 		// Retain the Git intent until the operator reconciles the ref.
-		return &runImplOut{uncertain: true, diagnostics: shortMsg(err)}, nil
+		return nil, &runImplOut{uncertain: true, diagnostics: shortMsg(err)}, nil
 	}
 	checkDetail := "implementation checkout validated"
 	if err != nil {
 		checkDetail = "implementation checkout: " + shortMsg(err)
 	}
 	if saveErr := completeGitIntent(w, checkSeq, a.taskID, knownParent, "", checkDetail, time.Since(checkStart).Milliseconds(), err == nil, a.clocks); saveErr != nil {
-		return nil, saveErr
+		return nil, nil, saveErr
 	}
 	if err != nil {
 		if a.store.ExecutionUncertain() {
-			return &runImplOut{uncertain: true, diagnostics: "implementation checkout inspection: " + shortMsg(err)}, nil
+			return nil, &runImplOut{uncertain: true, diagnostics: "implementation checkout inspection: " + shortMsg(err)}, nil
 		}
 		if workExpired {
-			return &runImplOut{blocked: true, blockReason: "limit_reached: active budget exhausted before implementation"}, nil
+			return nil, &runImplOut{blocked: true, blockReason: "limit_reached: active budget exhausted before implementation"}, nil
 		}
-		return &runImplOut{blocked: true, blockReason: "implementation checkout drift: " + shortMsg(err)}, nil
+		return nil, &runImplOut{blocked: true, blockReason: "implementation checkout drift: " + shortMsg(err)}, nil
+	}
+	if ctx.Err() != nil {
+		return nil, &runImplOut{launchFailed: true, diagnostics: "execution interrupted"}, nil
+	}
+	snap = w.Snapshot()
+	if a.clocks.plan != nil && role == state.RoleDeveloper {
+		if reason := usageHold(snap.Usage[role], lim.DeveloperTokens); reason != "" {
+			return nil, &runImplOut{pauseReason: "developer " + reason}, nil
+		}
 	}
 	if err := verifyExeIdentity(exe, hash); err != nil {
-		return &runImplOut{blocked: true, blockReason: shortMsg(err)}, nil
+		return nil, &runImplOut{blocked: true, blockReason: shortMsg(err)}, nil
 	}
 	childEnv, err := process.BuildEnv(a.parentEnv, cfg.InheritEnv, cfg.Env)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	resumeID := ""
 	if policy == "reuse" {
 		resumeID = snap.Sessions[key]
 	}
 	if resumeID != "" && collectReviewSessions(snap.Sessions)[resumeID] {
-		return &runImplOut{blocked: true, blockReason: "session_unverified: implementation resume uses a review session"}, nil
+		return nil, &runImplOut{blocked: true, blockReason: "session_unverified: implementation resume uses a review session"}, nil
 	}
-	if err := w.CheckLaunchAllowed(); err != nil {
-		return nil, err
+	if err := a.clocks.checkLaunch(w); err != nil {
+		return nil, nil, err
 	}
 	deadline := clampAgent(lim, a.clocks.remainingTask(lim), a.clocks.remainingRun(lim))
 	if deadline <= 0 {
-		return &runImplOut{blocked: true, blockReason: "limit_reached: active budget exhausted"}, nil
+		return nil, &runImplOut{blocked: true, blockReason: "limit_reached: active budget exhausted"}, nil
 	}
 	nxt := w.Snapshot()
 	seq := nxt.OpSeqHighWater + 1
 	nxt.Revision++
+	var op *state.Operation
 	if role == state.RoleDeveloper {
-		nxt.CurrentOperation = state.PaidIntent(seq, state.OpDevelop, a.taskID, role, allowanceMs(deadline))
+		op = state.PaidIntent(seq, state.OpDevelop, a.taskID, role, allowanceMs(deadline))
 		nxt.Reservations.DeveloperInvocations++
 		nxt.Reservations.DeveloperAttempts[a.taskID]++
 	} else {
-		nxt.CurrentOperation = state.PaidLeadIntent(seq, a.taskID, allowanceMs(deadline))
+		op = state.PaidLeadIntent(seq, a.taskID, allowanceMs(deadline))
 		nxt.Reservations.ReviewerInvocations++
 		nxt.Reservations.LeadCorrections[a.taskID]++
 	}
-	nxt.CurrentOperation.TaskParent = knownParent
+	op.TaskParent = knownParent
+	a.clocks.anchorIntent(op)
+	if background {
+		nxt.Operations = append(nxt.Operations, op)
+	} else {
+		nxt.CurrentOperation = op
+	}
 	for i := range nxt.Tasks {
 		if nxt.Tasks[i].ID == a.taskID && (a.implementer == "lead" || nxt.Reservations.DeveloperAttempts[a.taskID] > 1) {
 			nxt.Tasks[i].State = state.TaskCorrecting
 		}
 	}
 	a.clocks.applyActive(&nxt, a.taskID)
-	launchCtx, cancelLaunch := a.clocks.budgetContext(ctx, lim)
-	defer cancelLaunch()
+	launchCtx, cancelLaunch := context.WithTimeout(ctx, deadline)
 	if err := w.Save(nxt); err != nil {
-		return nil, err
+		cancelLaunch()
+		return nil, nil, err
 	}
+	return &implementationProcess{
+		seq: seq, role: role, key: key, phase: phaseFor(a.implementer), model: cfg.Model,
+		resumeID: resumeID, parent: knownParent, deadline: deadline, ctx: launchCtx, cancel: cancelLaunch,
+		spec: process.Spec{Path: exe, Args: cfg.Argv[1:], Dir: devPath, Env: childEnv, Timeout: deadline, MaxOutput: 1 << 20},
+	}, nil, nil
+}
 
-	start := time.Now()
-	pres, runErr, startErr := runManaged(launchCtx, w, a.runner, process.Spec{
-		Path: exe, Args: cfg.Argv[1:], Dir: devPath, Env: childEnv, Timeout: deadline, MaxOutput: 1 << 20,
-	})
-	if startErr != nil {
-		return nil, startErr
-	}
-	duration := time.Since(start).Milliseconds()
+func settleImplementation(a *runImplArgs, invocation *implementationProcess, pres process.Result, runErr error, duration int64) (*runImplOut, error) {
+	w := a.w
+	seq, role, key, phase := invocation.seq, invocation.role, invocation.key, invocation.phase
+	resumeID, knownParent, deadline := invocation.resumeID, invocation.parent, invocation.deadline
 	failure, uncertain := processFailure(pres, runErr)
 	out := &runImplOut{record: InvocationRecord{
-		Seq: seq, Role: role, Phase: phase, Deadline: deadline, ResumeID: resumeID, Model: cfg.Model, DurationMs: duration,
+		Seq: seq, Role: role, Phase: phase, Deadline: deadline, ResumeID: resumeID, Model: invocation.model, DurationMs: duration,
 	}}
 	result := state.Result{
 		Version: state.SnapshotVersion, Seq: seq, RunID: w.RunID(), Kind: state.OpDevelop, TaskID: a.taskID,
-		TaskParent: knownParent, Phase: phase, Model: cfg.Model, DurationMs: duration,
+		TaskParent: knownParent, Phase: phase, Model: invocation.model, DurationMs: duration,
 		PID: pres.Pid, PGID: pres.Pid, Cleanup: state.CleanupConfirmed, CleanupDetail: pres.CleanupDetail,
 	}
-	nxt = w.Snapshot()
+	nxt := w.Snapshot()
 	if failure == "" && a.dev.next >= len(a.dev.Steps) {
 		failure = "fake implementer produced no payload"
 	}
@@ -672,7 +736,7 @@ func runImplementationTurn(ctx context.Context, a *runImplArgs) (*runImplOut, er
 			}
 			if step.Action != nil {
 				request := DeveloperRequest{
-					WorkDir: devPath, Task: copyTask(a.task), ResumeID: resumeID,
+					WorkDir: invocation.spec.Dir, Task: copyTask(a.task), ResumeID: resumeID,
 					GateFailure: boundedText(a.lastGateFailure, 8<<10),
 				}
 				if HandoffComplete(a.lastHandoff) {
@@ -713,13 +777,20 @@ func runImplementationTurn(ctx context.Context, a *runImplArgs) (*runImplOut, er
 			result.Cleanup, result.CleanupDetail = state.CleanupUncertain, failure
 		}
 	}
+	if result.Passed {
+		out.record.Passed = true
+		if a.clocks.plan != nil {
+			taskSnapshot(&nxt, a.taskID).Attempt = fmt.Sprintf("a%d", seq)
+		}
+	}
 	if err := finishProcess(w, nxt, result, a.clocks); err != nil {
 		return nil, err
 	}
-	if !result.Passed {
-		return out, nil
-	}
-	out.record.Passed = true
+	return out, nil
+}
+
+func sealImplementation(ctx context.Context, a *runImplArgs, seq uint64, knownParent string, out *runImplOut) (*runImplOut, error) {
+	w := a.w
 	if ctx.Err() != nil {
 		return out, nil
 	}
@@ -730,8 +801,13 @@ func runImplementationTurn(ctx context.Context, a *runImplArgs) (*runImplOut, er
 		return nil, err
 	}
 	gitStart := time.Now()
-	sealCtx, cancelSeal, git := a.clocks.gitContext(ctx, w, lim)
-	candidate, _, err := a.store.Seal(sealCtx, a.taskID, attempt, a.task.CommitMessage, a.parentEnv)
+	sealCtx, cancelSeal, git := a.clocks.gitContext(ctx, w, approvalLimits(w.Snapshot()))
+	var candidate string
+	if a.clocks.plan == nil {
+		candidate, _, err = a.store.Seal(sealCtx, a.taskID, attempt, a.task.CommitMessage, a.parentEnv)
+	} else {
+		candidate, _, err = a.store.SealAt(sealCtx, a.taskID, a.generation, knownParent, attempt, a.task.CommitMessage, a.parentEnv)
+	}
 	cancelSeal()
 	if git.err != nil {
 		return nil, git.err

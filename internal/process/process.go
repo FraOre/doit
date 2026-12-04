@@ -103,6 +103,9 @@ type Spec struct {
 	Timeout time.Duration
 	// MaxOutput bounds each captured stream in bytes; <=0 selects the default.
 	MaxOutput int64
+	// StartGuard optionally coordinates the actual spawn with a shared
+	// launch fence. It must either call start once or return an error.
+	StartGuard func(start func() error) error
 	// OnStart observes the owned group leader before waiting for the child.
 	// Like the stream callbacks, it must return promptly.
 	OnStart func(pid int)
@@ -341,7 +344,25 @@ func (r *Runner) invoke(ctx context.Context, spec Spec, maxOut int64) (Result, e
 	} else if spec.StdinFile != nil {
 		cmd.Stdin = spec.StdinFile
 	}
-	startErr := cmd.Start()
+	startChild := func() error {
+		if err := ctx.Err(); err != nil {
+			res.Cancelled, res.TimedOut = true, err == context.DeadlineExceeded
+			return err
+		}
+		select {
+		case <-timeoutCh:
+			res.Cancelled, res.TimedOut = true, true
+			return context.DeadlineExceeded
+		default:
+			return cmd.Start()
+		}
+	}
+	var startErr error
+	if spec.StartGuard == nil {
+		startErr = startChild()
+	} else {
+		startErr = spec.StartGuard(startChild)
+	}
 	// Close only the runner's pipe endpoints. The child has its own stdin
 	// descriptor after start, and the caller retains any supplied file.
 	stdoutW.Close()

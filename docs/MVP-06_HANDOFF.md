@@ -59,7 +59,8 @@ protocol](AGENT_PROTOCOL.md).
   Review requests, including acceptance and malformed-response retries,
   count against the existing review cycle cap. Fixtures that exercise every
   correction cycle must provide sufficient review and invocation budgets.
-- Keep subprocesses sequential. Preserve deadline clamping, active-time
+- Keep each task's subprocess phases sequential. Multi-task overlap is added
+  by MVP-07 only for independent tasks. Preserve deadline clamping, active-time
   accounting, durable result evidence and cleanup checks. After an
   interruption, preserve the correction role and spent reservations.
   Uncertain execution keeps the root-wide launch fence in force.

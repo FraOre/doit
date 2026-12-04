@@ -98,14 +98,23 @@ approved inputs. Explicit resume requires verified native session identity.
 After lead implementation, final acceptance requires a review session that
 did not participate in implementation.
 
-The technical lead must not remain running while the developer
-is working, and vice versa.
+Within one task, the technical lead and its developer must not overlap. In
+multi-task execution, one lead review may overlap a developer working on an
+independent task. Lead implementation and review share one exclusive lead
+slot.
 
-Only one agent may execute at a time in the MVP.
+For multi-task execution, `limits.concurrent_developers` defaults to 1 and
+keeps execution fully sequential. Larger approved values bound independent
+developer tasks. The technical-lead slot is single and shared by review and
+lead implementation. A review may overlap a developer working on an
+independent task. Verification and integration have one ordered lane.
+Task and run budgets must account for overlap without double-counting wall
+time.
 
 ## 5. Task Execution
 
-A task becomes eligible when all its dependencies are approved.
+A task becomes eligible when all its dependencies are approved, in stable
+approved DAG order.
 
 The default execution lifecycle is:
 
@@ -121,8 +130,10 @@ The default execution lifecycle is:
 8. Accept only after mandatory verification and independent review of the
    exact candidate. Preserve the work and block if acceptance is out of
    reach within the configured budgets.
-9. Persist intent, evidence, and workflow transitions throughout. Continue
-   with the next eligible task when safe.
+9. Persist intent, evidence, and workflow transitions throughout. Schedule
+   eligible tasks within approved concurrency limits. A stable integration
+   lane serializes mandatory verification and publication. Hold its slot
+   through candidate corrections and re-verification.
 
 Tasks with sufficient implementation instructions should not
 require an additional planning invocation before development.
@@ -166,6 +177,8 @@ cycles.
 
 The following limits must be configurable:
 
+- Maximum concurrent developers, default 1, which makes the workflow fully
+  sequential when set to its default.
 - Maximum review cycles per task.
 - Maximum development attempts per task, including initial implementation.
   The default of three attempts permits two ordinary correction cycles.
@@ -243,7 +256,10 @@ already approved tasks.
 Recovery must account for potentially incomplete filesystem
 changes and interrupted agent operations.
 
-State updates must be atomic.
+State updates must be atomic. Persist each state-changing operation as a
+sequence-addressed intent and immutable result before applying its transition.
+Readers may use prior complete snapshots. One controller remains the sole
+state writer while bounded task operations overlap.
 
 Concurrent execution of the same workflow must be prevented.
 
@@ -274,7 +290,11 @@ when the provider does not expose sufficient information.
 ## 11. Repository Safety
 
 Development takes place in isolated Git worktrees in a private per-run
-repository. Approved tasks advance a private checkpoint. The owner chooses
+repository. Seal each task against its remembered approved parent. Before
+integration, cleanly three-way integrate it onto the newest approved tip and
+create a new anchor; verify and review that exact integrated candidate before
+publication. A conflict blocks that task and its dependents and preserves its
+work. Root integrity or cleanup uncertainty holds the run. Approved tasks advance a private checkpoint. The owner chooses
 when to import it into the source repository.
 
 Existing user changes must not be overwritten.
@@ -363,7 +383,8 @@ The initial release will not include:
 
 - Advanced semantic convergence detection.
 - AI-powered orchestration.
-- Parallel agent execution.
+- Unbounded or native parallel agent execution (MVP-07 adds bounded
+  deterministic scheduling with internal fakes).
 - Web dashboards.
 - Distributed execution.
 - Cloud-hosted workflow management.
