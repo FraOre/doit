@@ -403,9 +403,10 @@ func recordNativeUsage(snap *state.Snapshot, result *state.Result, record *Invoc
 		}
 	} else if turn.stepUsage != nil {
 		u := turn.stepUsage
-		result.UsageSession, result.UsageScope = u.SessionID, nonEmptyOr(u.Scope, "step")
-		result.UsageIncomplete = u.Incomplete
-		result.Incomplete = u.Incomplete
+		result.UsageSession = nonEmptyOr(u.SessionID, FormatOpID(result.Seq))
+		result.UsageScope = nonEmptyOr(u.Scope, "step")
+		result.UsageIncomplete = u.Incomplete || u.SessionID == ""
+		result.Incomplete = result.UsageIncomplete
 		limit := len(turn.stepParts)
 		if limit > state.MaxResultUsageSteps {
 			limit = state.MaxResultUsageSteps
