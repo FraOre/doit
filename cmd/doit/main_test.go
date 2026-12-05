@@ -11,7 +11,7 @@ import (
 )
 
 func TestVersionAndHelp(t *testing.T) {
-	topHelp := "Usage: doit <command>\n\nCommands\n  help [COMMAND]  Show help\n  version         Show the doit version\n  validate        Validate a plan and print approval inputs\n"
+	topHelp := "Usage: doit <command>\n\nCommands\n  help [COMMAND]  Show help\n  version         Show the doit version\n  init            Create a private local configuration template\n  validate        Validate a plan and print approval inputs\n"
 	tests := []struct {
 		name       string
 		args       []string
@@ -23,6 +23,7 @@ func TestVersionAndHelp(t *testing.T) {
 		{name: "help prints top help", args: []string{"help"}, wantStatus: 0, wantStdout: topHelp},
 		{name: "help help prints usage", args: []string{"help", "help"}, wantStatus: 0, wantStdout: "Usage: doit help [COMMAND]\n"},
 		{name: "help version prints usage", args: []string{"help", "version"}, wantStatus: 0, wantStdout: "Usage: doit version\n"},
+		{name: "help init prints usage", args: []string{"help", "init"}, wantStatus: 0, wantStdout: "Usage: doit [--state-dir DIR] init [--repo DIR] [--config FILE]\n"},
 		{name: "help validate prints usage", args: []string{"help", "validate"}, wantStatus: 0, wantStdout: "Usage: doit [--state-dir DIR] validate --plan FILE [--repo DIR] [--config FILE] [--base REV] [--json]\n"},
 		{name: "version prints dev", args: []string{"version"}, wantStatus: 0, wantStdout: "doit dev\n"},
 		{name: "unknown help topic", args: []string{"help", "unknown"}, wantStatus: 2, wantStderr: "unknown"},
@@ -277,6 +278,64 @@ func TestValidateCLI(t *testing.T) {
 			if strings.Contains(stdout.String(), sentinel) || strings.Contains(stderr.String(), sentinel) {
 				t.Fatalf("secret leaked in CLI output")
 			}
+		}
+	})
+}
+
+func TestInitCLI(t *testing.T) {
+	repoDir := t.TempDir()
+	gitForCLI(t, repoDir, "init", "-q")
+	gitForCLI(t, repoDir, "config", "user.email", "t@t.t")
+	gitForCLI(t, repoDir, "config", "user.name", "t")
+	os.WriteFile(filepath.Join(repoDir, "f.txt"), []byte("hello\n"), 0o644)
+	gitForCLI(t, repoDir, "add", ".")
+	gitForCLI(t, repoDir, "commit", "-qm", "feat: init")
+	stateDir := filepath.Join(t.TempDir(), "state")
+
+	t.Run("creates private template and refuses overwrite", func(t *testing.T) {
+		target := filepath.Join(t.TempDir(), "doit.local.json")
+		var stdout, stderr bytes.Buffer
+		if got := run([]string{"--state-dir", stateDir, "init", "--repo", repoDir, "--config", target}, &stdout, &stderr); got != 0 {
+			t.Fatalf("init status=%d stderr=%q", got, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), target) {
+			t.Fatalf("init stdout=%q want target", stdout.String())
+		}
+		fi, err := os.Stat(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm()&0o077 != 0 {
+			t.Fatalf("init file must be owner-only, got %o", fi.Mode().Perm())
+		}
+		var stdout2, stderr2 bytes.Buffer
+		if got := run([]string{"--state-dir", stateDir, "init", "--repo", repoDir, "--config", target}, &stdout2, &stderr2); got != 2 {
+			t.Fatalf("overwrite status=%d want 2", got)
+		}
+		if !strings.Contains(stderr2.String(), "already exists") {
+			t.Fatalf("overwrite stderr=%q", stderr2.String())
+		}
+	})
+
+	t.Run("warns on tracked location", func(t *testing.T) {
+		tracked := filepath.Join(repoDir, "doit.local.json")
+		os.WriteFile(tracked, []byte("{}\n"), 0o644)
+		gitForCLI(t, repoDir, "add", "doit.local.json")
+		os.Remove(tracked)
+		var stdout, stderr bytes.Buffer
+		if got := run([]string{"--state-dir", stateDir, "init", "--repo", repoDir}, &stdout, &stderr); got != 0 {
+			t.Fatalf("init status=%d stderr=%q", got, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "tracked") {
+			t.Fatalf("tracked init must warn, stderr=%q", stderr.String())
+		}
+		os.Remove(filepath.Join(repoDir, "doit.local.json"))
+	})
+
+	t.Run("misuse", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		if got := run([]string{"--state-dir", stateDir, "init", "--repo", repoDir, "extra"}, &stdout, &stderr); got != 2 {
+			t.Fatalf("status=%d want 2", got)
 		}
 	})
 }

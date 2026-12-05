@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 
+	"github.com/FraOre/doit/internal/native"
 	"github.com/FraOre/doit/internal/validate"
 )
 
@@ -21,11 +24,13 @@ const topHelp = `Usage: doit <command>
 Commands
   help [COMMAND]  Show help
   version         Show the doit version
+  init            Create a private local configuration template
   validate        Validate a plan and print approval inputs
 `
 
 const helpHelpUsage = "Usage: doit help [COMMAND]\n"
 const versionUsage = "Usage: doit version\n"
+const initUsage = "Usage: doit [--state-dir DIR] init [--repo DIR] [--config FILE]\n"
 const validateUsage = "Usage: doit [--state-dir DIR] validate --plan FILE [--repo DIR] [--config FILE] [--base REV] [--json]\n"
 
 // run dispatches CLI arguments and reports the process exit status.
@@ -59,6 +64,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintf(stdout, "doit %s\n", version)
 		return 0
+	case "init":
+		return runInit(globalStateDir, rest[1:], stdout, stderr)
 	case "validate":
 		return runValidate(globalStateDir, rest[1:], stdout, stderr)
 	default:
@@ -83,6 +90,9 @@ func runHelp(args []string, stdout, stderr io.Writer) int {
 	case "version":
 		fmt.Fprint(stdout, versionUsage)
 		return 0
+	case "init":
+		fmt.Fprint(stdout, initUsage)
+		return 0
 	case "validate":
 		fmt.Fprint(stdout, validateUsage)
 		return 0
@@ -99,6 +109,162 @@ type validateFlags struct {
 	config   string
 	base     string
 	json     bool
+}
+
+func runInit(globalStateDir string, args []string, stdout, stderr io.Writer) int {
+	_ = globalStateDir
+	repo := ""
+	config := ""
+	stateDir := ""
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		switch a {
+		case "--repo":
+			if repo != "" {
+				fmt.Fprintln(stderr, "duplicate --repo")
+				return 2
+			}
+			if i+1 >= len(args) {
+				fmt.Fprintln(stderr, "missing value for --repo")
+				return 2
+			}
+			repo = args[i+1]
+			i += 2
+		case "--config":
+			if config != "" {
+				fmt.Fprintln(stderr, "duplicate --config")
+				return 2
+			}
+			if i+1 >= len(args) {
+				fmt.Fprintln(stderr, "missing value for --config")
+				return 2
+			}
+			config = args[i+1]
+			i += 2
+		case "--state-dir":
+			if stateDir != "" {
+				fmt.Fprintln(stderr, "duplicate --state-dir")
+				return 2
+			}
+			if i+1 >= len(args) {
+				fmt.Fprintln(stderr, "missing value for --state-dir")
+				return 2
+			}
+			stateDir = args[i+1]
+			_ = stateDir
+			i += 2
+		case "--":
+			i++
+			if i < len(args) {
+				fmt.Fprintf(stderr, "too many arguments %q\n", args[i])
+				return 2
+			}
+		default:
+			if strings.HasPrefix(a, "-") {
+				fmt.Fprintf(stderr, "unknown flag %q\n", a)
+				return 2
+			}
+			fmt.Fprintf(stderr, "too many arguments %q\n", a)
+			return 2
+		}
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintln(stderr, "init: cannot determine working directory")
+		return 2
+	}
+	repoInput := repo
+	if repoInput == "" {
+		repoInput = wd
+	}
+	repoAbs := repoInput
+	if !filepath.IsAbs(repoAbs) {
+		repoAbs = filepath.Join(wd, repoAbs)
+	}
+	repoAbs = filepath.Clean(repoAbs)
+	repoRoot, err := gitRoot(repoAbs)
+	if err != nil {
+		fmt.Fprintf(stderr, "init: %s\n", err.Error())
+		return 2
+	}
+	configPath := config
+	if configPath == "" {
+		configPath = filepath.Join(repoRoot, "doit.local.json")
+	} else if !filepath.IsAbs(configPath) {
+		configPath = filepath.Join(wd, configPath)
+	}
+	configPath = filepath.Clean(configPath)
+	if _, err := os.Lstat(configPath); err == nil {
+		fmt.Fprintf(stderr, "init: config file already exists: %s\n", configPath)
+		return 2
+	} else if !os.IsNotExist(err) {
+		fmt.Fprintf(stderr, "init: cannot inspect config path: %v\n", err)
+		return 2
+	}
+	if warn := initLocationWarning(repoRoot, configPath); warn != "" {
+		fmt.Fprintln(stderr, warn)
+	}
+	if err := native.WriteInitFile(configPath); err != nil {
+		fmt.Fprintf(stderr, "init: %s\n", err.Error())
+		return 2
+	}
+	fmt.Fprintf(stdout, "init: created %s\n", configPath)
+	return 0
+}
+
+func gitRoot(dir string) (string, error) {
+	cmd := exec.Command("git", "rev-parse", "--show-toplevel")
+	cmd.Dir = dir
+	cmd.Env = []string{"GIT_TERMINAL_PROMPT=0", "PATH=" + os.Getenv("PATH")}
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve git repository root")
+	}
+	root := strings.TrimSpace(string(out))
+	if root == "" || !filepath.IsAbs(root) {
+		return "", fmt.Errorf("cannot resolve git repository root")
+	}
+	clean := filepath.Clean(root)
+	resolved, err := filepath.EvalSymlinks(clean)
+	if err == nil {
+		clean = filepath.Clean(resolved)
+	}
+	return clean, nil
+}
+
+func initLocationWarning(repoRoot, configPath string) string {
+	rel, err := filepath.Rel(repoRoot, configPath)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return ""
+	}
+	tracked := gitIsTracked(repoRoot, rel)
+	ignored := gitIsIgnored(repoRoot, rel)
+	return native.WarnUntracked(tracked, ignored, configPath)
+}
+
+func gitIsTracked(repoRoot, rel string) bool {
+	cmd := exec.Command("git", "ls-files", "--", rel)
+	cmd.Dir = repoRoot
+	cmd.Env = []string{"GIT_TERMINAL_PROMPT=0", "PATH=" + os.Getenv("PATH")}
+	out, err := cmd.Output()
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if strings.TrimSpace(line) == strings.TrimSpace(rel) {
+			return true
+		}
+	}
+	return false
+}
+
+func gitIsIgnored(repoRoot, rel string) bool {
+	cmd := exec.Command("git", "check-ignore", "-q", "--", rel)
+	cmd.Dir = repoRoot
+	cmd.Env = []string{"GIT_TERMINAL_PROMPT=0", "PATH=" + os.Getenv("PATH")}
+	err := cmd.Run()
+	return err == nil
 }
 
 func runValidate(globalStateDir string, args []string, stdout, stderr io.Writer) int {
