@@ -263,6 +263,16 @@ if [ "$has_run" = 1 ]; then
       echo "permission denied: EACCES writing file" >&2
       exit 3
       ;;
+    quota)
+      echo "{\"type\":\"step_start\",\"timestamp\":1,\"sessionID\":\"$SESS\",\"part\":{\"id\":\"prt_s1\",\"sessionID\":\"$SESS\",\"messageID\":\"$MSG\",\"type\":\"step-start\"}}"
+      echo "{\"type\":\"error\",\"timestamp\":2,\"sessionID\":\"$SESS\",\"error\":{\"message\":\"quota exceeded: usage limit reached, resets at 12:00\",\"type\":\"quota_exceeded\"}}"
+      exit 0
+      ;;
+    rate_limit)
+      echo "{\"type\":\"step_start\",\"timestamp\":1,\"sessionID\":\"$SESS\",\"part\":{\"id\":\"prt_s1\",\"sessionID\":\"$SESS\",\"messageID\":\"$MSG\",\"type\":\"step-start\"}}"
+      echo "{\"type\":\"error\",\"timestamp\":2,\"sessionID\":\"$SESS\",\"error\":{\"message\":\"rate limit exceeded: too many requests, resets in 60s\",\"type\":\"rate_limit_exceeded\"}}"
+      exit 0
+      ;;
     *)
       emit_start "$SESS" "s1"
       emit_text "$FAKE_TEXT" "$SESS"

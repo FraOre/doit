@@ -102,8 +102,36 @@ const (
 	KindTransport  = "transport"
 	KindPermission = "permission"
 	KindProvider   = "provider"
+	KindQuota      = "quota"
 	KindInvocation = "invocation"
 	KindCancelled  = "cancelled"
+)
+
+// Usage scopes and quota kinds for MVP-13 native observations.
+//
+// OpenCode step_finish tokens are per-step deltas summed within one
+// invocation (scope per-step-sum). They are disjoint by (session, part)
+// identity; a repeated part counts once. Codex turn.completed tokens are
+// cumulative session counters requiring a baseline delta (see codex
+// package); the scope labels here keep the two families distinct so the
+// durable ledger never mixes a resume-cumulative observation with a
+// per-step sum. Cached and reasoning tokens are supplemental breakdowns:
+// the chargeable metric is input plus output only where both map reliably,
+// and cached/reasoning are never summed into input/output.
+const (
+	// UsageScopePerStepSum labels a sum of disjoint per-step observations
+	// from a single invocation.
+	UsageScopePerStepSum = "per-step-sum"
+	// QuotaKindQuota labels an explicit quota/usage-limit signal.
+	QuotaKindQuota = "quota"
+	// QuotaKindRateLimit labels an explicit rate-limit signal.
+	QuotaKindRateLimit = "rate-limit"
+	// maxQuotaDetail bounds the retained structured quota excerpt.
+	maxQuotaDetail = 512
+	// maxObservationID bounds the stable observation identity.
+	maxObservationID = 512
+	// maxResetHint bounds the retained reset hint excerpt.
+	maxResetHint = 128
 )
 
 // Config is the approved operator profile for one developer turn.
@@ -153,12 +181,46 @@ type Observer func(sessionID string) error
 
 // Usage is normalized per-invocation token observation. Nil means the
 // measurement was missing and is recorded explicitly as unknown.
+//
+// Scope is UsageScopePerStepSum when the counters below sum disjoint
+// per-step step_finish observations from this invocation; it is empty when
+// no session was evidenced. SessionID is the native session the counters
+// belong to (exactly one validated sessionID), empty when unknown or
+// ambiguous. ObservationID is the stable bounded identity
+// "<session>#steps:<counted>#op:<opID>" distinguishing this per-step sum
+// from a cumulative resume observation and from other operations reusing
+// the same session with equal step counts; empty when no session was
+// evidenced. CountedSteps is the number of distinct (session, part)
+// step_finish records summed. Incomplete marks partial or lower-bound
+// coverage; absent counters stay nil and are never zero-filled.
+// Unattributed marks deltas spanning an interrupted invocation.
 type Usage struct {
 	InputTokens     *int64
 	OutputTokens    *int64
 	CachedTokens    *int64
 	ReasoningTokens *int64
 	Incomplete      bool
+	Unattributed    bool
+	Scope           string
+	SessionID       string
+	ObservationID   string
+	CountedSteps    int
+}
+
+// Quota is a bounded structured quota or rate-limit observation. Known is
+// true only when a reliable structured native error (error.type/message)
+// carries an explicit quota or rate-limit signal; arbitrary stdout/stderr
+// prose never sets it. Kind is QuotaKindQuota or QuotaKindRateLimit when
+// Known. Detail is the bounded excerpt of the structured message, SessionID
+// is the session where the signal was observed, and ResetHint is the bounded
+// reset hint (for example "resets at 12:00") when evidenced, else empty.
+// Quota never predicts billing and never unlocks work on a timer.
+type Quota struct {
+	Known     bool
+	Kind      string
+	Detail    string
+	SessionID string
+	ResetHint string
 }
 
 // Result is the typed observation for one invocation.
@@ -168,6 +230,7 @@ type Result struct {
 	Summary       string
 	BlockReason   string
 	Usage         Usage
+	Quota         Quota
 	ExitCode      int
 	Exited        bool
 	Signaled      bool
@@ -873,6 +936,47 @@ func (t *pinnedTokens) normalized() (input, output, cached, reasoning *int64) {
 	return input, output, cached, reasoning
 }
 
+// pinnedTokensSnapshot is the comparable per-step token record used to
+// detect contradictory repeats of the same (session, part) identity.
+// Nil means the counter was absent in that record.
+type pinnedTokensSnapshot struct {
+	input, output, cached, reasoning *int64
+	hasTokens                        bool
+}
+
+func snapshotTokens(t *pinnedTokens) pinnedTokensSnapshot {
+	if t == nil {
+		return pinnedTokensSnapshot{}
+	}
+	in, out, cached, reason := t.normalized()
+	return pinnedTokensSnapshot{input: copyPtr(in), output: copyPtr(out), cached: copyPtr(cached), reasoning: copyPtr(reason), hasTokens: true}
+}
+
+func copyPtr(v *int64) *int64 {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	return &c
+}
+
+func equalPtr(a, b *int64) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func (s pinnedTokensSnapshot) equal(o pinnedTokensSnapshot) bool {
+	if s.hasTokens != o.hasTokens {
+		return false
+	}
+	return equalPtr(s.input, o.input) && equalPtr(s.output, o.output) && equalPtr(s.cached, o.cached) && equalPtr(s.reasoning, o.reasoning)
+}
+
 func firstNonNil(vs ...*int64) *int64 {
 	for _, v := range vs {
 		if v != nil {
@@ -892,6 +996,9 @@ type streamState struct {
 	sessions       []string
 	seen           map[string]bool
 	seenParts      map[string]bool
+	seenTokens     map[string]pinnedTokensSnapshot
+	contradictory  bool
+	quotaSignal    *terminalError
 	inputSum       int64
 	outputSum      int64
 	cachedSum      int64
@@ -900,6 +1007,7 @@ type streamState struct {
 	hasOutput      bool
 	hasCached      bool
 	hasReason      bool
+	countedSteps   int
 	incomplete     bool
 	text           map[textPartID][]byte
 	lastText       textPartID
@@ -1184,9 +1292,62 @@ func extractTokens(m map[string]json.RawMessage) *pinnedTokens {
 	return nil
 }
 
+// quotaKind maps a structured terminal message to a bounded quota signal.
+// It returns QuotaKindRateLimit, QuotaKindQuota, or "" when the signal is
+// not an explicit quota or rate-limit. Only structured error.type/message
+// reach this function; arbitrary prose never does.
+//
+// Matching is deliberately strict to avoid false positives from incidental
+// text: bare "quota" or a bare "429" substring is not enough. Explicit
+// multi-word phrases (for example "quota exceeded", "usage limit",
+// "rate limit") or the normalized underscore forms (for example
+// "quota_exceeded", "rate_limit_exceeded") are required, and "429" must
+// appear as a standalone token.
+func quotaKind(message, errType string) string {
+	lower := strings.ToLower(message + " " + errType)
+	// Normalize separators so "quota_exceeded" and "quota-exceeded" match
+	// the spaced phrase forms below.
+	normalized := strings.ReplaceAll(strings.ReplaceAll(lower, "_", " "), "-", " ")
+	for _, m := range []string{"rate limit", "too many requests"} {
+		if strings.Contains(normalized, m) {
+			return QuotaKindRateLimit
+		}
+	}
+	if containsStandalone429(lower) {
+		return QuotaKindRateLimit
+	}
+	for _, m := range []string{
+		"quota exceeded", "usage limit", "usage not included",
+		"out of credits", "spend cap", "rollout budget", "budget exhausted",
+	} {
+		if strings.Contains(normalized, m) {
+			return QuotaKindQuota
+		}
+	}
+	return ""
+}
+
+// containsStandalone429 reports whether "429" appears as a standalone token
+// rather than as part of a longer digit run (for example "14290").
+func containsStandalone429(lower string) bool {
+	for i := 0; i+3 <= len(lower); i++ {
+		if lower[i] != '4' || lower[i+1] != '2' || lower[i+2] != '9' {
+			continue
+		}
+		beforeOK := i == 0 || lower[i-1] < '0' || lower[i-1] > '9'
+		afterOK := i+3 >= len(lower) || lower[i+3] < '0' || lower[i+3] > '9'
+		if beforeOK && afterOK {
+			return true
+		}
+	}
+	return false
+}
+
 // classifyTerminal maps reliable structured native signals to
-// permission/provider. It consults the structured error.type and message;
-// arbitrary prose is never consulted here.
+// permission/quota/provider. It consults the structured error.type and
+// message; arbitrary prose is never consulted here. Explicit quota or
+// rate-limit signals classify as quota to keep them distinct from generic
+// provider failures; other provider markers stay provider.
 func classifyTerminal(message, errType string) string {
 	lower := strings.ToLower(message + " " + errType)
 	permissionMarkers := []string{
@@ -1199,9 +1360,12 @@ func classifyTerminal(message, errType string) string {
 			return KindPermission
 		}
 	}
+	if quotaKind(message, errType) != "" {
+		return KindQuota
+	}
 	providerMarkers := []string{
-		"authentication", "unauthorized", "invalid api key", "rate limit",
-		"quota", "payment required", "overloaded", "service unavailable",
+		"authentication", "unauthorized", "invalid api key",
+		"payment required", "overloaded", "service unavailable",
 		"model unavailable",
 	}
 	for _, m := range providerMarkers {
@@ -1301,10 +1465,22 @@ func parseStreamLine(line []byte, st *streamState) (fatal string) {
 		if st.seenParts == nil {
 			st.seenParts = map[string]bool{}
 		}
+		if st.seenTokens == nil {
+			st.seenTokens = map[string]pinnedTokensSnapshot{}
+		}
+		curSnap := snapshotTokens(toks)
 		if st.seenParts[key] {
+			// Repeated part: a contradictory repeat with different token
+			// values invalidates complete coverage. Identical repeats
+			// still count once.
+			if prev, ok := st.seenTokens[key]; ok && !prev.equal(curSnap) {
+				st.contradictory = true
+				st.incomplete = true
+			}
 			return ""
 		}
 		st.seenParts[key] = true
+		st.seenTokens[key] = curSnap
 		if toks == nil {
 			st.incomplete = true
 			return ""
@@ -1341,6 +1517,12 @@ func parseStreamLine(line []byte, st *streamState) (fatal string) {
 			st.reasonSum += *reason
 			st.hasReason = true
 		}
+		// Count this distinct (session, part) record once toward the
+		// per-step-sum identity, even when it is usage-partial: the sum
+		// remains a lower bound and Incomplete carries the coverage gap.
+		// Cached/reasoning stay supplemental and are never folded into
+		// input/output.
+		st.countedSteps++
 		// A usage-only tail without input/output still leaves coverage
 		// incomplete (carried, not failed).
 		if in == nil || out == nil {
@@ -1366,6 +1548,12 @@ func parseStreamLine(line []byte, st *streamState) (fatal string) {
 		}
 		if st.terminal == nil {
 			st.terminal = &terminalError{message: msg, errType: errType, session: sess}
+		}
+		// Collect reliable quota evidence independently of terminal
+		// precedence: the first explicit quota/rate-limit signal is
+		// retained even when a generic terminal arrived first.
+		if st.quotaSignal == nil && quotaKind(msg, errType) != "" {
+			st.quotaSignal = &terminalError{message: msg, errType: errType, session: sess}
 		}
 		return ""
 	default:
@@ -1771,26 +1959,56 @@ func Run(ctx context.Context, runner *process.Runner, cfg Config, req Request, c
 	if pres.Cleanup != process.CleanupConfirmed {
 		out.ErrorKind = KindCancelled
 		out.Detail = boundedDetail("opencode: cleanup unconfirmed: " + pres.CleanupDetail)
+		st := parsePartialUsage(pres.Stdout)
+		fillUsage(&out, st, req.OpID, true)
+		fillQuota(&out, st)
+		if len(st.sessions) == 1 {
+			out.SessionID = st.sessions[0]
+		}
 		return out, nil
 	}
 	if pres.StdoutTruncated || pres.StderrTruncated {
 		out.ErrorKind = KindTransport
 		out.Detail = boundedDetail("opencode: output-limit: stream truncated")
+		st := parsePartialUsage(pres.Stdout)
+		fillUsage(&out, st, req.OpID, true)
+		fillQuota(&out, st)
+		if len(st.sessions) == 1 {
+			out.SessionID = st.sessions[0]
+		}
 		return out, nil
 	}
 	if pres.TimedOut {
 		out.ErrorKind = KindCancelled
 		out.Detail = boundedDetail("opencode: timed out")
+		st := parsePartialUsage(pres.Stdout)
+		fillUsage(&out, st, req.OpID, true)
+		fillQuota(&out, st)
+		if len(st.sessions) == 1 {
+			out.SessionID = st.sessions[0]
+		}
 		return out, nil
 	}
 	if pres.Cancelled {
 		out.ErrorKind = KindCancelled
 		out.Detail = boundedDetail("opencode: cancelled")
+		st := parsePartialUsage(pres.Stdout)
+		fillUsage(&out, st, req.OpID, true)
+		fillQuota(&out, st)
+		if len(st.sessions) == 1 {
+			out.SessionID = st.sessions[0]
+		}
 		return out, nil
 	}
 	if pres.Signaled {
 		out.ErrorKind = KindCancelled
 		out.Detail = boundedDetail("opencode: exited by signal: " + pres.Signal)
+		st := parsePartialUsage(pres.Stdout)
+		fillUsage(&out, st, req.OpID, true)
+		fillQuota(&out, st)
+		if len(st.sessions) == 1 {
+			out.SessionID = st.sessions[0]
+		}
 		return out, nil
 	}
 	// Drain stdout and stderr independently; the runner already captured both.
@@ -1819,6 +2037,10 @@ func Run(ctx context.Context, runner *process.Runner, cfg Config, req Request, c
 			// Malformed JSON-looking lines, partial frames and limit
 			// violations fail; unknown well-formed events were ignored.
 			// A trailing partial that fails to parse is a partial frame.
+			// Any fatal after validated usage marks the stream incomplete
+			// so a malformed tail after valid usage never reports complete
+			// coverage.
+			st.incomplete = true
 			if strings.HasPrefix(fatal, "transport:") || strings.HasPrefix(fatal, "output-limit:") {
 				out.ErrorKind = KindTransport
 			} else {
@@ -1829,7 +2051,7 @@ func Run(ctx context.Context, runner *process.Runner, cfg Config, req Request, c
 			} else {
 				out.Detail = boundedDetail("opencode: " + fatal)
 			}
-			fillUsage(&out, st)
+			fillUsage(&out, st, req.OpID, false)
 			if len(st.sessions) == 1 {
 				out.SessionID = st.sessions[0]
 			}
@@ -1845,30 +2067,41 @@ func Run(ctx context.Context, runner *process.Runner, cfg Config, req Request, c
 	if len(st.sessions) == 0 {
 		out.ErrorKind = KindProtocol
 		out.Detail = boundedDetail("opencode: session_unverified: missing required session evidence")
-		fillUsage(&out, st)
+		fillUsage(&out, st, req.OpID, false)
 		return out, nil
 	}
 	if len(st.sessions) > 1 {
 		out.ErrorKind = KindProtocol
 		out.Detail = boundedDetail("opencode: session_unverified: conflicting session identities")
 		out.SessionID = st.sessions[0]
-		fillUsage(&out, st)
+		fillUsage(&out, st, req.OpID, false)
 		return out, nil
 	}
 	out.SessionID = st.sessions[0]
 	if req.ResumeSessionID != "" && out.SessionID != req.ResumeSessionID {
 		out.ErrorKind = KindProtocol
 		out.Detail = boundedDetail("opencode: session_unverified: returned session does not match resumed session")
-		fillUsage(&out, st)
+		fillUsage(&out, st, req.OpID, false)
 		return out, nil
 	}
 	// Recognized terminal errors take precedence over any envelope. The
-	// structured error.type (not code) drives classification.
+	// structured error.type (not code) drives classification. An explicit
+	// quota/rate-limit signal collected later in the stream survives a
+	// generic terminal that arrived first.
 	if st.terminal != nil {
 		kind := classifyTerminal(st.terminal.message, st.terminal.errType)
+		if kind == "" || kind == KindProtocol {
+			if st.quotaSignal != nil {
+				if qk := quotaKind(st.quotaSignal.message, st.quotaSignal.errType); qk != "" {
+					kind = KindQuota
+				}
+			}
+		}
 		switch kind {
 		case KindPermission:
 			out.ErrorKind = KindPermission
+		case KindQuota:
+			out.ErrorKind = KindQuota
 		case KindProvider:
 			out.ErrorKind = KindProvider
 		default:
@@ -1879,7 +2112,8 @@ func Run(ctx context.Context, runner *process.Runner, cfg Config, req Request, c
 		if !pres.Exited || pres.ExitCode != 0 {
 			out.Detail = boundedDetail(out.Detail + fmt.Sprintf(" (exit %d)", pres.ExitCode))
 		}
-		fillUsage(&out, st)
+		fillUsage(&out, st, req.OpID, false)
+		fillQuota(&out, st)
 		return out, nil
 	}
 	// Fallback classification for nonzero exit without a structured error,
@@ -1897,7 +2131,7 @@ func Run(ctx context.Context, runner *process.Runner, cfg Config, req Request, c
 			out.ErrorKind = KindInvocation
 			out.Detail = boundedDetail(fmt.Sprintf("opencode: process exit %d", pres.ExitCode))
 		}
-		fillUsage(&out, st)
+		fillUsage(&out, st, req.OpID, false)
 		return out, nil
 	}
 	// Require zero exit (checked), confirmed cleanup (checked) and matching
@@ -1905,7 +2139,7 @@ func Run(ctx context.Context, runner *process.Runner, cfg Config, req Request, c
 	if len(st.text) == 0 {
 		out.ErrorKind = KindProtocol
 		out.Detail = boundedDetail("opencode: missing final assistant text")
-		fillUsage(&out, st)
+		fillUsage(&out, st, req.OpID, false)
 		return out, nil
 	}
 	// Projected IDs encode the ordinal. Live IDs encode an event ID and
@@ -1916,7 +2150,7 @@ func Run(ctx context.Context, runner *process.Runner, cfg Config, req Request, c
 			if id.message == st.lastText.message && !id.projected() {
 				out.ErrorKind = KindProtocol
 				out.Detail = "opencode: final text has ambiguous live and reconciliation part identity"
-				fillUsage(&out, st)
+				fillUsage(&out, st, req.OpID, false)
 				return out, nil
 			}
 		}
@@ -1926,7 +2160,7 @@ func Run(ctx context.Context, runner *process.Runner, cfg Config, req Request, c
 		out.ErrorKind = KindProtocol
 		out.InvalidPayload = true
 		out.Detail = boundedDetail("opencode: developer envelope exceeds 16 KiB")
-		fillUsage(&out, st)
+		fillUsage(&out, st, req.OpID, false)
 		return out, nil
 	}
 	outcome, summary, blockReason, verr := validateEnvelope(finalText, req.TaskID, req.OpID)
@@ -1934,7 +2168,7 @@ func Run(ctx context.Context, runner *process.Runner, cfg Config, req Request, c
 		out.ErrorKind = KindProtocol
 		out.InvalidPayload = true
 		out.Detail = boundedDetail("opencode: invalid implementation payload: " + shortErr(verr))
-		fillUsage(&out, st)
+		fillUsage(&out, st, req.OpID, false)
 		return out, nil
 	}
 	out.Outcome = outcome
@@ -1942,13 +2176,24 @@ func Run(ctx context.Context, runner *process.Runner, cfg Config, req Request, c
 	out.BlockReason = blockReason
 	out.ErrorKind = KindOK
 	out.Detail = boundedDetail("opencode: " + outcome)
-	fillUsage(&out, st)
+	fillUsage(&out, st, req.OpID, false)
 	// A missing usage-only tail after a valid envelope leaves partial usage
 	// but does not invalidate the envelope (v2 defect tolerance).
 	return out, nil
 }
 
-func fillUsage(out *Result, st *streamState) {
+func observationID(session string, counted int, opID string) string {
+	if session == "" {
+		return ""
+	}
+	obs := session + "#steps:" + fmt.Sprint(counted)
+	if strings.TrimSpace(opID) != "" {
+		obs += "#op:" + strings.TrimSpace(opID)
+	}
+	return truncateBounded(obs, maxObservationID)
+}
+
+func fillUsage(out *Result, st *streamState, opID string, interrupted bool) {
 	if st.hasInput {
 		v := st.inputSum
 		out.Usage.InputTokens = &v
@@ -1965,7 +2210,126 @@ func fillUsage(out *Result, st *streamState) {
 		v := st.reasonSum
 		out.Usage.ReasoningTokens = &v
 	}
-	out.Usage.Incomplete = st.incomplete || len(st.pendingUsage) != 0 || !st.hasInput || !st.hasOutput
+	out.Usage.Incomplete = st.incomplete || st.contradictory || len(st.pendingUsage) != 0 || !st.hasInput || !st.hasOutput
+	// Conflicting session identities can never report complete coverage:
+	// the sums below span sessions and stay a lower bound at best.
+	if len(st.sessions) != 1 {
+		out.Usage.Incomplete = true
+	}
+	// Scope and stable identity distinguish this per-step sum from a
+	// cumulative resume observation. They are set whenever exactly one
+	// native session was evidenced, even when counters are unknown, so a
+	// resumed observation keeps its scope. The operation suffix keeps
+	// consecutive observations in one reused session distinct. Absent
+	// counters stay nil.
+	if len(st.sessions) == 1 {
+		out.Usage.SessionID = st.sessions[0]
+		out.Usage.Scope = UsageScopePerStepSum
+		out.Usage.CountedSteps = st.countedSteps
+		out.Usage.ObservationID = observationID(st.sessions[0], st.countedSteps, opID)
+	} else {
+		out.Usage.SessionID = ""
+		out.Usage.Scope = ""
+		out.Usage.ObservationID = ""
+		out.Usage.CountedSteps = st.countedSteps
+	}
+	// Interrupted invocations keep any partial sum as a lower bound but
+	// mark it unattributed so the ledger never treats it as a clean delta.
+	if interrupted && (st.hasInput || st.hasOutput || st.hasCached || st.hasReason) {
+		out.Usage.Unattributed = true
+		out.Usage.Incomplete = true
+	}
+	// Retain any explicit quota/rate-limit signal observed in the same
+	// stream, independently of terminal precedence. Generic provider and
+	// permission terminals leave Quota unknown. The first explicit signal
+	// wins; incidental text never matches quotaKind.
+	if st.quotaSignal != nil {
+		kind := quotaKind(st.quotaSignal.message, st.quotaSignal.errType)
+		if kind != "" {
+			detail := firstNonEmpty(st.quotaSignal.message, st.quotaSignal.errType)
+			out.Quota.Known = true
+			out.Quota.Kind = kind
+			out.Quota.Detail = truncateBounded(strings.TrimSpace(detail), maxQuotaDetail)
+			if len(st.sessions) == 1 {
+				out.Quota.SessionID = st.sessions[0]
+			} else if st.quotaSignal.session != "" {
+				out.Quota.SessionID = st.quotaSignal.session
+			}
+			out.Quota.ResetHint = extractResetHint(detail)
+		}
+	} else if st.terminal != nil {
+		if kind := quotaKind(st.terminal.message, st.terminal.errType); kind != "" {
+			detail := firstNonEmpty(st.terminal.message, st.terminal.errType)
+			out.Quota.Known = true
+			out.Quota.Kind = kind
+			out.Quota.Detail = truncateBounded(strings.TrimSpace(detail), maxQuotaDetail)
+			if len(st.sessions) == 1 {
+				out.Quota.SessionID = st.sessions[0]
+			} else if st.terminal.session != "" {
+				out.Quota.SessionID = st.terminal.session
+			}
+			out.Quota.ResetHint = extractResetHint(detail)
+		}
+	}
+}
+
+// fillQuota retains a bounded structured quota observation when a terminal
+// error carries an explicit quota or rate-limit signal. It collects the
+// first explicit signal independently of terminal precedence so a generic
+// terminal arriving first cannot hide a later quota signal. Permission and
+// generic provider terminals leave Quota unknown, and arbitrary prose never
+// populates it.
+func fillQuota(out *Result, st *streamState) {
+	out.Quota = Quota{}
+	signal := st.quotaSignal
+	if signal == nil {
+		signal = st.terminal
+	}
+	if signal == nil {
+		return
+	}
+	kind := quotaKind(signal.message, signal.errType)
+	if kind == "" {
+		return
+	}
+	detail := firstNonEmpty(signal.message, signal.errType)
+	out.Quota.Known = true
+	out.Quota.Kind = kind
+	out.Quota.Detail = truncateBounded(strings.TrimSpace(detail), maxQuotaDetail)
+	if len(st.sessions) == 1 {
+		out.Quota.SessionID = st.sessions[0]
+	} else if signal.session != "" {
+		out.Quota.SessionID = signal.session
+	}
+	out.Quota.ResetHint = extractResetHint(detail)
+}
+
+var resetHintRe = regexp.MustCompile(`(?i)resets?\s+(?:at|in)\s+[^\n\r]{1,64}`)
+
+// extractResetHint retains a bounded reset hint (for example
+// "resets at 12:00") when the structured message evidences one.
+func extractResetHint(message string) string {
+	m := resetHintRe.FindString(message)
+	if m == "" {
+		return ""
+	}
+	m = strings.TrimSpace(m)
+	return truncateBounded(m, maxResetHint)
+}
+
+func truncateBounded(s string, max int) string {
+	s = strings.ReplaceAll(s, "\x00", "�")
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "�")
+	}
+	if len(s) <= max {
+		return s
+	}
+	cut := max
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 func boundedDetail(s string) string {
@@ -1982,6 +2346,21 @@ func boundedDetail(s string) string {
 		s = s[:limit]
 	}
 	return s
+}
+
+// parsePartialUsage best-effort parses stdout for interrupted paths. It
+// accumulates whatever validated per-step sums preceded the interruption
+// and ignores malformed tails so the caller can retain a lower bound as
+// unattributed rather than unknown.
+func parsePartialUsage(stdout []byte) *streamState {
+	st := &streamState{}
+	for _, line := range bytes.Split(stdout, []byte("\n")) {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		_ = parseStreamLine(line, st)
+	}
+	return st
 }
 
 func firstNonEmpty(vs ...string) string {

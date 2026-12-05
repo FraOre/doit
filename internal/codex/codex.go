@@ -145,6 +145,39 @@ type Request struct {
 	StartGuard func(start func() error) error
 }
 
+// Usage scopes and quota kinds for MVP-13 native observations.
+//
+// Codex turn.completed usage carries per-turn cumulative session counters
+// from the same scope and session. Deltas come only from comparable
+// nondecreasing counters with a valid baseline: fresh turns use a zero
+// baseline, resumed turns require the caller-supplied cursor, and resumed
+// turns without a cursor yield unknown usage. OpenCode step_finish tokens
+// are per-step sums (see opencode package); the scope labels keep the two
+// families distinct so the durable ledger never mixes a cumulative resume
+// observation with a per-step sum. Cached and reasoning tokens are
+// supplemental breakdowns: the chargeable metric is input plus output only
+// where both map reliably, and cached/reasoning are never summed into
+// input/output.
+const (
+	// UsageScopeCumulativeDelta labels a delta of cumulative session
+	// counters for this turn (fresh zero-baseline or resumed minus cursor).
+	UsageScopeCumulativeDelta = "cumulative-delta"
+	// UsageScopeCumulativeSnapshot labels the validated absolute cumulative
+	// counters for the thread at this turn. It is thread-scoped like the
+	// delta but never mixes a per-turn delta with a reusable resume cursor.
+	UsageScopeCumulativeSnapshot = "cumulative-snapshot"
+	// QuotaKindQuota labels an explicit quota/usage-limit signal.
+	QuotaKindQuota = "quota"
+	// QuotaKindRateLimit labels an explicit rate-limit signal.
+	QuotaKindRateLimit = "rate-limit"
+	// maxQuotaDetail bounds the retained structured quota excerpt.
+	maxQuotaDetail = 512
+	// maxObservationID bounds the stable observation identity.
+	maxObservationID = 512
+	// maxResetHint bounds the retained reset hint excerpt.
+	maxResetHint = 128
+)
+
 // Observer synchronously records the first trustworthy session ID during the
 // stream for durable recording. If persistence fails it returns an error and
 // the adapter cancels through the runner.
@@ -152,6 +185,19 @@ type Observer func(sessionID string) error
 
 // Usage is normalized per-invocation token observation. Nil means the
 // measurement was missing and is recorded explicitly as unknown.
+//
+// Scope is UsageScopeCumulativeDelta when the counters below derive from
+// cumulative session counters for this turn; it is empty when no thread
+// was evidenced. SessionID is the native thread the counters belong to,
+// empty when unknown or ambiguous. ObservationID is the stable bounded
+// identity "<thread>#turns:<count>#op:<opID>" distinguishing this
+// cumulative turn observation from per-step sums and from other operations
+// reusing the same thread with equal turn counts; empty when no thread was
+// evidenced.
+// Turns is the number of turn.completed events observed. Incomplete marks
+// partial or unknown coverage; absent counters stay nil and are never
+// zero-filled. Unattributed marks deltas spanning an interrupted
+// invocation.
 type Usage struct {
 	InputTokens     *int64
 	OutputTokens    *int64
@@ -159,6 +205,27 @@ type Usage struct {
 	ReasoningTokens *int64
 	Incomplete      bool
 	Unattributed    bool
+	Scope           string
+	SessionID       string
+	ObservationID   string
+	Turns           int
+}
+
+// Quota is a bounded structured quota or rate-limit observation. Known is
+// true only when a reliable structured terminal error (turn.failed/error
+// message) carries an explicit quota or rate-limit signal; arbitrary
+// stdout/stderr prose never sets it. Kind is QuotaKindQuota or
+// QuotaKindRateLimit when Known. Detail is the bounded excerpt of the
+// structured message, SessionID is the thread where the signal was
+// observed, and ResetHint is the bounded reset hint (for example
+// "resets at 12:00") when evidenced, else empty. Quota never predicts
+// billing and never unlocks work on a timer.
+type Quota struct {
+	Known     bool
+	Kind      string
+	Detail    string
+	SessionID string
+	ResetHint string
 }
 
 // Finding is one normalized review finding.
@@ -183,15 +250,24 @@ type Handoff struct {
 
 // Result is the typed observation for one invocation.
 type Result struct {
-	SessionID     string
-	Verdict       string // review only: approved|changes_requested|blocked
-	Outcome       string // implement only: ready|blocked
-	Summary       string
-	BlockReason   string
-	Findings      []Finding
-	Decisions     []string
-	Correction    Handoff
-	Usage         Usage
+	SessionID   string
+	Verdict     string // review only: approved|changes_requested|blocked
+	Outcome     string // implement only: ready|blocked
+	Summary     string
+	BlockReason string
+	Findings    []Finding
+	Decisions   []string
+	Correction  Handoff
+	Usage       Usage
+	// Snapshot is the validated thread-scoped cumulative counters observed
+	// in this turn's single turn.completed. It is nil when no single
+	// valid cumulative observation exists (missing, ambiguous or
+	// contradictory streams). When non-nil it can seed the next resumed
+	// turn's Baseline cursor while the current no-baseline delta stays
+	// unknown. Cached and reasoning tokens stay supplemental and absent
+	// counters stay nil.
+	Snapshot      *Usage
+	Quota         Quota
 	ExitCode      int
 	Exited        bool
 	Signaled      bool
@@ -1026,21 +1102,75 @@ func parseStreamLine(line []byte, st *streamState) (fatal string) {
 	}
 }
 
+// quotaKind maps a structured terminal message to a bounded quota signal.
+// It returns QuotaKindQuota, QuotaKindRateLimit, or "" when the signal is
+// not an explicit quota or rate-limit. Only structured turn.failed/error
+// messages reach this function; arbitrary prose never does.
+//
+// Matching is strict: bare "quota" or a bare "429" substring is not enough.
+// Explicit multi-word phrases (for example "quota exceeded", "usage limit",
+// "rate limit") are required, and "429" must appear as a standalone token.
+func quotaKind(message string) string {
+	lower := strings.ToLower(message)
+	normalized := strings.ReplaceAll(strings.ReplaceAll(lower, "_", " "), "-", " ")
+	for _, m := range []string{
+		"you've hit your usage limit", "you have hit your usage limit",
+		"usage limit", "quota exceeded", "out of credits",
+		"spend cap", "usage not included",
+		"upgrade to plus", "check your plan and billing",
+		"shared rollout token budget exhausted", "rollout budget",
+		"budget exhausted",
+	} {
+		if strings.Contains(normalized, m) {
+			return QuotaKindQuota
+		}
+	}
+	for _, m := range []string{
+		"rate limit", "too many requests",
+	} {
+		if strings.Contains(normalized, m) {
+			return QuotaKindRateLimit
+		}
+	}
+	if containsStandalone429(lower) {
+		return QuotaKindRateLimit
+	}
+	return ""
+}
+
+// containsStandalone429 reports whether "429" appears as a standalone token
+// rather than as part of a longer digit run (for example "14290").
+func containsStandalone429(lower string) bool {
+	for i := 0; i+3 <= len(lower); i++ {
+		if lower[i] != '4' || lower[i+1] != '2' || lower[i+2] != '9' {
+			continue
+		}
+		beforeOK := i == 0 || lower[i-1] < '0' || lower[i-1] > '9'
+		afterOK := i+3 >= len(lower) || lower[i+3] < '0' || lower[i+3] > '9'
+		if beforeOK && afterOK {
+			return true
+		}
+	}
+	return false
+}
+
 // classifyTerminal maps reliable structured native signals to
 // permission/provider/quota. Arbitrary prose is never consulted here; only
 // structured turn.failed/error messages reach this function.
 func classifyTerminal(message string) string {
 	lower := strings.ToLower(message)
+	normalized := strings.ReplaceAll(strings.ReplaceAll(lower, "_", " "), "-", " ")
 	// Quota first: usage limits, billing, credits, spend caps.
 	quotaMarkers := []string{
 		"you've hit your usage limit", "you have hit your usage limit",
 		"usage limit", "quota exceeded", "out of credits",
-		"spend cap", "usage_not_included", "usage not included",
+		"spend cap", "usage not included",
 		"upgrade to plus", "check your plan and billing",
 		"shared rollout token budget exhausted", "rollout budget",
+		"budget exhausted",
 	}
 	for _, m := range quotaMarkers {
-		if strings.Contains(lower, m) {
+		if strings.Contains(normalized, m) {
 			return KindQuota
 		}
 	}
@@ -1607,6 +1737,13 @@ func checkFinalFile(finalPath, privateDir string) ([]byte, error) {
 }
 
 func fillUsage(out *Result, st *streamState, req Request, interrupted bool) {
+	annotateUsageScope(out, st, req.OpID)
+	maybeFillQuotaFromState(out, st)
+	// Conflicting session identities can never report complete coverage.
+	conflictingSessions := len(st.sessions) != 1
+	if conflictingSessions {
+		out.Usage.Incomplete = true
+	}
 	// Derive the observed cumulative counters from the single turn.completed.
 	var obs *rawUsage
 	if len(st.completedUsage) == 1 {
@@ -1640,6 +1777,11 @@ func fillUsage(out *Result, st *streamState, req Request, interrupted bool) {
 	if obs.incomplete {
 		out.Usage.Incomplete = true
 	}
+	// Populate the thread-scoped cumulative snapshot alongside the delta.
+	// It carries the absolute observed counters so the next resumed turn
+	// can seed its Baseline cursor, even when the current delta stays
+	// unknown (for example a resumed turn without a cursor).
+	populateSnapshot(out, st, req, obsInput, obsOutput, obsCached, obsReason, obs.incomplete)
 	isFresh := req.ResumeSessionID == ""
 	if isFresh {
 		// Zero baseline.
@@ -1665,6 +1807,7 @@ func fillUsage(out *Result, st *streamState, req Request, interrupted bool) {
 		}
 		if interrupted && (out.Usage.InputTokens != nil || out.Usage.OutputTokens != nil) {
 			out.Usage.Unattributed = true
+			out.Usage.Incomplete = true
 		}
 		return
 	}
@@ -1725,10 +1868,227 @@ func fillUsage(out *Result, st *streamState, req Request, interrupted bool) {
 	}
 	if interrupted && (out.Usage.InputTokens != nil || out.Usage.OutputTokens != nil) {
 		out.Usage.Unattributed = true
+		out.Usage.Incomplete = true
 	}
 	if out.Usage.InputTokens == nil && out.Usage.OutputTokens == nil {
 		out.Usage.Incomplete = true
 	}
+}
+
+// annotateUsageScope preserves the cumulative scope and stable identity for
+// this turn. It is set whenever exactly one native thread was evidenced,
+// even when counters are unknown (for example a resumed turn without a
+// cursor), so the ledger can distinguish a cumulative resume observation
+// from per-step sums. The operation suffix keeps consecutive observations
+// in one reused thread distinct. Absent counters stay nil.
+func annotateUsageScope(out *Result, st *streamState, opID string) {
+	out.Usage.Turns = st.turnCompleted
+	if len(st.sessions) == 1 {
+		out.Usage.SessionID = st.sessions[0]
+		out.Usage.Scope = UsageScopeCumulativeDelta
+		obs := st.sessions[0] + "#turns:" + fmt.Sprint(st.turnCompleted)
+		if strings.TrimSpace(opID) != "" {
+			obs += "#op:" + strings.TrimSpace(opID)
+		}
+		out.Usage.ObservationID = truncateBounded(obs, maxObservationID)
+	} else {
+		out.Usage.SessionID = ""
+		out.Usage.Scope = ""
+		out.Usage.ObservationID = ""
+	}
+}
+
+// populateSnapshot records the validated absolute cumulative counters for
+// the thread so the next resumed turn can seed its Baseline cursor. It is
+// populated only when exactly one thread and one turn.completed with usable
+// counters were evidenced; otherwise Snapshot stays nil. Absent counters
+// stay nil and cached/reasoning stay supplemental.
+func populateSnapshot(out *Result, st *streamState, req Request, obsInput, obsOutput, obsCached, obsReason *int64, obsIncomplete bool) {
+	out.Snapshot = nil
+	if len(st.sessions) != 1 {
+		return
+	}
+	if len(st.completedUsage) != 1 {
+		return
+	}
+	ru := st.completedUsage[0]
+	if !ru.present {
+		return
+	}
+	if obsInput == nil && obsOutput == nil && obsCached == nil && obsReason == nil {
+		return
+	}
+	snap := &Usage{
+		SessionID: st.sessions[0],
+		Scope:     UsageScopeCumulativeSnapshot,
+		Turns:     st.turnCompleted,
+	}
+	if obsInput != nil {
+		v := *obsInput
+		snap.InputTokens = &v
+	}
+	if obsOutput != nil {
+		v := *obsOutput
+		snap.OutputTokens = &v
+	}
+	if obsCached != nil {
+		v := *obsCached
+		snap.CachedTokens = &v
+	}
+	if obsReason != nil {
+		v := *obsReason
+		snap.ReasoningTokens = &v
+	}
+	snap.Incomplete = obsIncomplete || obsInput == nil || obsOutput == nil
+	obsID := st.sessions[0] + "#snapshot:" + fmt.Sprint(st.turnCompleted)
+	if strings.TrimSpace(req.OpID) != "" {
+		obsID += "#op:" + strings.TrimSpace(req.OpID)
+	}
+	snap.ObservationID = truncateBounded(obsID, maxObservationID)
+	out.Snapshot = snap
+}
+
+func terminalMessageFromState(st *streamState) string {
+	if st.turnFailed != nil {
+		return st.turnFailed.message
+	}
+	if st.errorEvent != nil {
+		return st.errorEvent.message
+	}
+	return ""
+}
+
+// quotaSignalFromState returns the first explicit quota/rate-limit signal
+// found in either structured terminal event, independently of which arrived
+// first. Generic terminals never hide an explicit quota signal carried by
+// the other event.
+func quotaSignalFromState(st *streamState) (kind, detail, session string) {
+	if st.turnFailed != nil {
+		if k := quotaKind(st.turnFailed.message); k != "" {
+			return k, strings.TrimSpace(st.turnFailed.message), st.turnFailed.session
+		}
+	}
+	if st.errorEvent != nil {
+		if k := quotaKind(st.errorEvent.message); k != "" {
+			return k, strings.TrimSpace(st.errorEvent.message), st.errorEvent.session
+		}
+	}
+	return "", "", ""
+}
+
+func maybeFillQuotaFromState(out *Result, st *streamState) {
+	kind, detail, session := quotaSignalFromState(st)
+	if kind == "" {
+		return
+	}
+	out.Quota.Known = true
+	out.Quota.Kind = kind
+	out.Quota.Detail = truncateBounded(detail, maxQuotaDetail)
+	if len(st.sessions) == 1 {
+		out.Quota.SessionID = st.sessions[0]
+	} else if session != "" {
+		out.Quota.SessionID = session
+	} else if out.SessionID != "" {
+		out.Quota.SessionID = out.SessionID
+	}
+	// The reset hint may arrive in either terminal event (turn.failed vs
+	// error) when both are present; retain it from whichever evidences it.
+	out.Quota.ResetHint = extractResetHint(detail)
+	if out.Quota.ResetHint == "" {
+		if st.turnFailed != nil {
+			out.Quota.ResetHint = extractResetHint(st.turnFailed.message)
+		}
+		if out.Quota.ResetHint == "" && st.errorEvent != nil {
+			out.Quota.ResetHint = extractResetHint(st.errorEvent.message)
+		}
+	}
+}
+
+// fillQuota retains a bounded structured quota observation when either
+// structured terminal message carries an explicit quota or rate-limit
+// signal. It collects the first explicit signal independently of terminal
+// precedence so a generic terminal cannot hide a later quota signal.
+// Permission and generic provider terminals leave Quota unknown, and
+// arbitrary prose never populates it.
+func fillQuota(out *Result, st *streamState, terminalMsg string) {
+	out.Quota = Quota{}
+	// Prefer an explicit signal from either terminal event over the
+	// precedence-chosen message.
+	if kind, detail, session := quotaSignalFromState(st); kind != "" {
+		out.Quota.Known = true
+		out.Quota.Kind = kind
+		out.Quota.Detail = truncateBounded(detail, maxQuotaDetail)
+		if len(st.sessions) == 1 {
+			out.Quota.SessionID = st.sessions[0]
+		} else if session != "" {
+			out.Quota.SessionID = session
+		} else if out.SessionID != "" {
+			out.Quota.SessionID = out.SessionID
+		}
+		out.Quota.ResetHint = extractResetHint(detail)
+		if out.Quota.ResetHint == "" {
+			if st.turnFailed != nil {
+				out.Quota.ResetHint = extractResetHint(st.turnFailed.message)
+			}
+			if out.Quota.ResetHint == "" && st.errorEvent != nil {
+				out.Quota.ResetHint = extractResetHint(st.errorEvent.message)
+			}
+		}
+		return
+	}
+	kind := quotaKind(terminalMsg)
+	if kind == "" {
+		return
+	}
+	out.Quota.Known = true
+	out.Quota.Kind = kind
+	out.Quota.Detail = truncateBounded(strings.TrimSpace(terminalMsg), maxQuotaDetail)
+	if len(st.sessions) == 1 {
+		out.Quota.SessionID = st.sessions[0]
+	} else if st.turnFailed != nil && st.turnFailed.session != "" {
+		out.Quota.SessionID = st.turnFailed.session
+	} else if st.errorEvent != nil && st.errorEvent.session != "" {
+		out.Quota.SessionID = st.errorEvent.session
+	} else if out.SessionID != "" {
+		out.Quota.SessionID = out.SessionID
+	}
+	out.Quota.ResetHint = extractResetHint(terminalMsg)
+	if out.Quota.ResetHint == "" {
+		if st.turnFailed != nil {
+			out.Quota.ResetHint = extractResetHint(st.turnFailed.message)
+		}
+		if out.Quota.ResetHint == "" && st.errorEvent != nil {
+			out.Quota.ResetHint = extractResetHint(st.errorEvent.message)
+		}
+	}
+}
+
+var resetHintRe = regexp.MustCompile(`(?i)resets?\s+(?:at|in)\s+[^\n\r]{1,64}`)
+
+// extractResetHint retains a bounded reset hint (for example
+// "resets at 12:00") when the structured message evidences one.
+func extractResetHint(message string) string {
+	m := resetHintRe.FindString(message)
+	if m == "" {
+		return ""
+	}
+	m = strings.TrimSpace(m)
+	return truncateBounded(m, maxResetHint)
+}
+
+func truncateBounded(s string, max int) string {
+	s = strings.ReplaceAll(s, "\x00", "�")
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "�")
+	}
+	if len(s) <= max {
+		return s
+	}
+	cut := max
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 func boundedDetail(s string) string {
@@ -2048,6 +2408,10 @@ func Run(ctx context.Context, runner *process.Runner, cfg Config, req Request, c
 		}
 		fatal := parseStreamLine(line, st)
 		if fatal != "" {
+			// Any fatal after validated usage marks the stream incomplete
+			// so a malformed tail after valid usage never reports complete
+			// coverage.
+			st.incomplete = true
 			if strings.HasPrefix(fatal, "transport:") || strings.HasPrefix(fatal, "output-limit:") {
 				out.ErrorKind = KindTransport
 			} else {
@@ -2100,6 +2464,17 @@ func Run(ctx context.Context, runner *process.Runner, cfg Config, req Request, c
 	}
 	if terminalMsg != "" {
 		kind := classifyTerminal(terminalMsg)
+		// An explicit quota/rate-limit signal collected from either
+		// terminal event survives a generic terminal that arrived first.
+		if kind == "" || kind == KindProtocol {
+			if qk, _, _ := quotaSignalFromState(st); qk != "" {
+				if qk == QuotaKindQuota {
+					kind = KindQuota
+				} else {
+					kind = KindProvider
+				}
+			}
+		}
 		switch kind {
 		case KindQuota:
 			out.ErrorKind = KindQuota
@@ -2115,6 +2490,7 @@ func Run(ctx context.Context, runner *process.Runner, cfg Config, req Request, c
 			out.Detail = boundedDetail(out.Detail + fmt.Sprintf(" (exit %d)", pres.ExitCode))
 		}
 		fillUsage(&out, st, req, false)
+		fillQuota(&out, st, terminalMsg)
 		return out, nil
 	}
 	// Fallback for nonzero exit without a structured error. Stderr prose
