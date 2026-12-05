@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "title": "Add inventory listing and document it",
+  "objectives": [
+    "Add a deterministic inventory listing command and document its behavior."
+  ],
+  "tasks": [
+    {
+      "id": "inventory-list",
+      "title": "List inventory in name order",
+      "instructions": "Implement the inventory list command using the repository's existing inventory loader. Print entries in ascending name order and succeed without output when the inventory is empty.",
+      "depends_on": [],
+      "acceptance_criteria": [
+        "list-order: Entries are printed in ascending name order.",
+        "list-empty: An empty inventory produces no rows and succeeds."
+      ],
+      "constraints": [
+        "Use the Go standard library."
+      ],
+      "commit_message": "feat: list inventory in name order",
+      "verification": [
+        {
+          "name": "tests",
+          "argv": [
+            "go",
+            "test",
+            "./..."
+          ],
+          "timeout": "2m"
+        }
+      ]
+    },
+    {
+      "id": "inventory-help",
+      "title": "Document inventory listing",
+      "instructions": "Add concise usage documentation for the inventory list command. Include its name ordering and empty-inventory behavior. Keep the example consistent with the implemented CLI.",
+      "depends_on": [
+        "inventory-list"
+      ],
+      "acceptance_criteria": [
+        "list-docs: The README documents the list command and both output behaviors."
+      ],
+      "constraints": [],
+      "commit_message": "docs: explain inventory list",
+      "verification": [
+        {
+          "name": "tests",
+          "argv": [
+            "go",
+            "test",
+            "./..."
+          ],
+          "timeout": "2m"
+        }
+      ]
+    }
+  ]
+}

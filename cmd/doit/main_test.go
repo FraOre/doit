@@ -37,7 +37,7 @@ func TestVersionAndHelp(t *testing.T) {
 		{name: "help stop prints usage", args: []string{"help", "stop"}, wantStatus: 0, wantStdout: "Usage: doit [--state-dir DIR] stop RUN_ID\n"},
 		{name: "help resume prints usage", args: []string{"help", "resume"}, wantStatus: 0, wantStdout: "Usage: doit [--state-dir DIR] resume RUN_ID [--recover retry|block]\n"},
 		{name: "help report prints usage", args: []string{"help", "report"}, wantStatus: 0, wantStdout: "Usage: doit [--state-dir DIR] report RUN_ID [--json]\n"},
-		{name: "version prints dev", args: []string{"version"}, wantStatus: 0, wantStdout: "doit dev\n"},
+		{name: "version prints release", args: []string{"version"}, wantStatus: 0, wantStdout: "doit 0.1.0\n"},
 		{name: "unknown help topic", args: []string{"help", "unknown"}, wantStatus: 2, wantStderr: "unknown"},
 		{name: "help version extra", args: []string{"help", "version", "extra"}, wantStatus: 2, wantStderr: "extra"},
 		{name: "version extra", args: []string{"version", "extra"}, wantStatus: 2, wantStderr: "extra"},

@@ -11,8 +11,9 @@ whether using multiple models reduces inference costs.
 
 ## Project Status
 
-Early development. The project is currently defining its initial
-architecture and MVP implementation.
+The v0.1.0 release candidate completes MVP-01 through MVP-15. Release
+verification and known limitations are recorded in the
+[MVP-15 handoff](docs/MVP-15_HANDOFF.md). Binaries have not been published.
 
 ## Motivation
 
@@ -69,11 +70,12 @@ direct integration with AI provider APIs.
 
 ## Available CLI
 
-The CLI is implemented with stable help, version, validate, start, logs,
-status, pause, stop, resume and report output:
+The CLI supports private local setup with init, plus stable help, version,
+validate, start, logs, status, pause, stop, resume and report output:
 
     doit help
     doit version
+    doit [--state-dir DIR] init [--repo DIR] [--config FILE]
     doit [--state-dir DIR] validate --plan FILE [--repo DIR] [--config FILE] [--base REV] [--json]
     doit [--state-dir DIR] start --plan FILE --approve DIGEST [--repo DIR] [--config FILE] [--base REV]
     doit [--state-dir DIR] logs RUN_ID [--task ID] [--follow] [--json]
@@ -82,6 +84,9 @@ status, pause, stop, resume and report output:
     doit [--state-dir DIR] stop RUN_ID
     doit [--state-dir DIR] resume RUN_ID [--recover retry|block]
     doit [--state-dir DIR] report RUN_ID [--json]
+
+See the [installation and usage guide](docs/INSTALLATION.md) for building,
+private profile setup, plan approval and a complete first run.
 
 Start revalidates the digest, enforces writer exclusivity and the root
 launch fence, durably creates the run, prints its ID before execution, and
@@ -171,14 +176,6 @@ hold disposition.
 Credential-free CI runs formatting, vet, tests and build on Linux and
 macOS.
 
-## Planned CLI
-
-The following commands describe the intended user interface.
-They are not implemented yet (except `help`, `version`, `validate`,
-`start`, `logs`, `status`, `pause`, `stop`, `resume` and `report` above).
-
-    doit init
-
 ## Planned Workflow
 
 1. The economical developer model implements the next eligible task.
@@ -211,11 +208,17 @@ can fail while the runner's cleanup guarantees still hold.
 
 ## Documentation
 
+- [Install and use doit](docs/INSTALLATION.md)
+- [Release preparation and smoke harness](docs/RELEASING.md)
+- [Paired manual-versus-doit benchmark protocol](docs/BENCHMARK.md)
+- [MVP-15 release handoff](docs/MVP-15_HANDOFF.md)
 - [Functional Requirements](docs/REQUIREMENTS.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Development Roadmap](docs/ROADMAP.md)
 - [Architecture Decision Records](docs/adr/)
 - [Engineering Guidelines](AGENTS.md)
+- [Two-task plan example](examples/two-task-plan.json)
+- [Private wrapper example](examples/private-wrapper.sh)
 
 ## License
 

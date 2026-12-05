@@ -24,8 +24,8 @@ import (
 	"github.com/FraOre/doit/internal/workspace"
 )
 
-// version is the deterministic bootstrap version.
-const version = "dev"
+// version identifies the release unless the build overrides it with -X.
+var version = "0.1.0"
 
 const topHelp = `Usage: doit <command>
 
