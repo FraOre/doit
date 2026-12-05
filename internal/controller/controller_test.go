@@ -53,7 +53,7 @@ func TestActiveClocksRetainFractions(t *testing.T) {
 }
 
 func TestUsageBudgetDelayedQuotaStopsNextPaidStart(t *testing.T) {
-	f := setupSingle(t, `, "limits": {"review_cycles": 5, "reviewer_invocations": 20}`, nil, nil)
+	f := setupSingle(t, `, "limits": {"review_cycles": 5, "reviewer_invocations": 20}`, []validate.Gate{{Name: "tests", Argv: []string{"gate"}}}, nil)
 	res := validateSingle(t, f)
 	w, err := state.CreateRunFromValidation(f.stateDir, res)
 	if err != nil {
@@ -65,6 +65,8 @@ func TestUsageBudgetDelayedQuotaStopsNextPaidStart(t *testing.T) {
 	start := func() error { starts++; return nil }
 	snap := w.Snapshot()
 	snap.CurrentOperation = state.PaidIntent(1, state.OpReview, "alpha", state.RoleReviewer, 1000)
+	snap.Reservations.ReviewerInvocations++
+	snap.Reservations.ReviewCycles["alpha"]++
 	snap.Revision++
 	if err := w.Save(snap); err != nil {
 		t.Fatal(err)

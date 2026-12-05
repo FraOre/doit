@@ -110,6 +110,10 @@ done
 [ "$effort" = 1 ]
 session="${requested:-thr-$op}"
 printf '{"type":"thread.started","thread_id":"%s"}\n' "$session"
+if [ "$FAKE_MODE" = quota ]; then
+  printf '%s\n' '{"type":"turn.failed","error":{"message":"UsageLimitReached"}}'
+  exit 1
+fi
 printf '%s\n' '{"type":"turn.started"}' '{"type":"turn.completed","usage":{"input_tokens":5,"cached_input_tokens":0,"output_tokens":2}}'
 if [ "$lead" = 1 ]; then
   printf 'second\n' > alpha.txt
@@ -129,7 +133,19 @@ if [ "$FAKE_MODE" != approved ] && [ "$(git show HEAD:alpha.txt)" = first ]; the
   findings='[{"id":"fix","severity":"blocking","criterion":2,"evidence":"first is incorrect","action":"write second"}]'
   handoff='{"defects":"first is incorrect","affected_files":"alpha.txt","recommended_fixes":"write second","preservation_constraints":"preserve base.txt","acceptance_criteria":"alpha contains second","regression_tests":"check alpha"}'
 fi
-printf '{"version":1,"task_id":"alpha","operation_id":"%s","candidate_commit":"%s","verdict":"%s","summary":"checked alpha","block_reason":"","findings":%s,"decisions":[],"correction_handoff":%s}\n' "$op" "$candidate" "$verdict" "$findings" "$handoff" > "$final"
+if [ "$FAKE_MODE" = stale-candidate ]; then candidate=deadbeefdeadbeefdeadbeefdeadbeefdeadbeef; fi
+if [ "$FAKE_MODE" = malformed-verdict ]; then
+  printf '{"version":1}\n' > "$final"
+  exit
+fi
+block_reason=''
+if [ "$FAKE_MODE" = sol-handoff-interrupt ] && [ "$verdict" = changes_requested ]; then
+  block_reason='The blocking correction must be completed before approval.'
+fi
+printf '{"version":1,"task_id":"alpha","operation_id":"%s","candidate_commit":"%s","verdict":"%s","summary":"checked alpha","block_reason":"%s","findings":%s,"decisions":[],"correction_handoff":%s}\n' "$op" "$candidate" "$verdict" "$block_reason" "$findings" "$handoff" > "$final"
+if [ "$FAKE_MODE" = sol-handoff-interrupt ] && [ "$verdict" = changes_requested ]; then
+  DOIT_TEST_PAUSE_HELPER=1 DOIT_TEST_STATE_ROOT="$FAKE_STATE" "$DOIT_TEST_BINARY" -test.run='^TestNativePauseRequestHelper$' >/dev/null 2>&1
+fi
 `
 
 func nativeFixture(t *testing.T, mode, version, settings string) (singleFixture, *validate.Result, string) {
@@ -137,6 +153,9 @@ func nativeFixture(t *testing.T, mode, version, settings string) (singleFixture,
 	gate := "#!/bin/sh\ntest -f alpha.txt"
 	if mode == "gate-correction" {
 		gate = "#!/bin/sh\ngrep -qx second alpha.txt"
+	}
+	if mode == "over-limit" {
+		gate = "#!/bin/sh\nexit 1"
 	}
 	f := setupSingle(t, settings, []validate.Gate{{Name: "check", Argv: []string{"check"}}}, map[string]string{"check": gate})
 	dir := t.TempDir()
@@ -175,6 +194,12 @@ func nativeFixture(t *testing.T, mode, version, settings string) (singleFixture,
 		env := map[string]string{
 			roleCfg.selector: filepath.Join(dir, roleCfg.profile),
 			"FAKE_DIR":       dir, "FAKE_STATE": f.stateDir, "FAKE_MODE": mode, "FAKE_VERSION": version,
+		}
+		if role == "reviewer" && mode == "sol-handoff-interrupt" {
+			env["DOIT_TEST_BINARY"], err = os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
 		}
 		if role == "reviewer" && mode == "probe-gate-drift" {
 			env["FAKE_GATE_PATH"] = filepath.Join(f.binDir, "gate-check")
@@ -373,6 +398,175 @@ func boolCount(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+func TestMVPFailureMatrix(t *testing.T) {
+	t.Run("success approves exact integrated candidate", func(t *testing.T) {
+		f, v, _ := nativeFixture(t, "approved", "2.4.3", "")
+		out, err := RunSingleTask(t.Context(), StartOptions{Validation: v, StateRoot: v.StateRoot, ParentEnv: f.parentEnv, Native: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.RunStatus != state.RunCompleted || out.TaskState != state.TaskApproved || out.ApprovedTip != out.Candidate || out.Candidate == f.head {
+			t.Fatalf("unexpected success outcome: %+v", out)
+		}
+	})
+
+	t.Run("malformed and stale verdicts cannot approve", func(t *testing.T) {
+		for _, mode := range []string{"malformed-verdict", "stale-candidate"} {
+			t.Run(mode, func(t *testing.T) {
+				settings := ",\"limits\":{\"review_cycles\":2,\"reviewer_invocations\":2}"
+				f, v, _ := nativeFixture(t, mode, "2.4.3", settings)
+				out, err := RunSingleTask(t.Context(), StartOptions{Validation: v, StateRoot: v.StateRoot, ParentEnv: f.parentEnv, Native: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if out.TaskState != state.TaskBlocked || out.ApprovedTip != f.head || out.Reservations.ReviewerInvocations != 2 {
+					t.Fatalf("invalid review output crossed the approval boundary: %+v", out)
+				}
+			})
+		}
+	})
+
+	t.Run("quota signal holds before another paid turn", func(t *testing.T) {
+		f, v, _ := nativeFixture(t, "quota", "2.4.3", ",\"limits\":{\"developer_invocations\":1,\"reviewer_invocations\":1}")
+		out, err := RunSingleTask(t.Context(), StartOptions{Validation: v, StateRoot: v.StateRoot, ParentEnv: f.parentEnv, Native: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.RunStatus != state.RunPaused || out.Reservations.DeveloperInvocations != 1 || out.Reservations.ReviewerInvocations != 1 {
+			t.Fatalf("quota did not hold the run at its reservation boundary: %+v", out)
+		}
+	})
+
+	t.Run("input drift stops before paid launch", func(t *testing.T) {
+		f, v, _ := nativeFixture(t, "drift", "2.4.3", "")
+		testWriteExe(t, f.binDir, "dev-tool", fakeOpenCode+"\n# changed after approval\n")
+		out, err := RunSingleTask(t.Context(), StartOptions{Validation: v, StateRoot: v.StateRoot, ParentEnv: f.parentEnv, Native: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.RunStatus != state.RunPaused || len(out.Invocations) != 0 || out.Reservations.DeveloperInvocations != 0 || out.Reservations.ReviewerInvocations != 0 {
+			t.Fatalf("approval drift allowed a paid turn: %+v", out)
+		}
+	})
+
+	t.Run("blocked task does not stop independent sibling", func(t *testing.T) {
+		f := setupSingle(t, "", []validate.Gate{{Name: "check", Argv: []string{"check"}}}, nil)
+		gate := filepath.Join(f.binDir, "gate-check")
+		plan := map[string]any{
+			"version": 1, "title": "Blocked sibling matrix", "objectives": []string{"Keep independent tasks moving."},
+			"tasks": []any{
+				map[string]any{"id": "alpha", "title": "Blocked task", "instructions": "Stop on an owner-level impediment.", "depends_on": []string{}, "acceptance_criteria": []string{"blocked: Owner input is unavailable."}, "constraints": []string{}, "commit_message": "feat: attempt blocked task", "verification": []any{map[string]any{"name": "check", "argv": []string{gate}, "cwd": "."}}},
+				map[string]any{"id": "beta", "title": "Independent task", "instructions": "Write beta.txt.", "depends_on": []string{}, "acceptance_criteria": []string{"beta: beta.txt exists."}, "constraints": []string{}, "commit_message": "feat: write beta task", "verification": []any{map[string]any{"name": "check", "argv": []string{gate}, "cwd": "."}}},
+			},
+		}
+		raw, err := json.Marshal(plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f.planPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		v := validateSingle(t, f)
+		out, err := RunPlan(t.Context(), StartOptions{
+			Validation: v, StateRoot: f.stateDir, ParentEnv: f.parentEnv,
+			Developers: map[string]*FakeDeveloper{
+				"alpha": {Steps: []DeveloperStep{{Outcome: "blocked", Summary: "waiting for owner input", BlockReason: "owner input is unavailable"}}},
+				"beta":  {Steps: []DeveloperStep{{Action: writeFileAction("beta.txt", "ready\n"), Summary: "wrote beta.txt"}}},
+			},
+			Reviewers: map[string]*FakeReviewer{"alpha": {}, "beta": {Steps: []ReviewStep{{Verdict: "approved", Summary: "beta is ready"}}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		states := map[string]string{}
+		for _, task := range out.Tasks {
+			states[task.ID] = task.State
+		}
+		if states["alpha"] != state.TaskBlocked || states["beta"] != state.TaskApproved || out.ApprovedTip == f.head {
+			t.Fatalf("blocked sibling stopped independent work: states=%v outcome=%+v", states, out)
+		}
+	})
+
+	t.Run("hard invocation limit prevents another developer launch", func(t *testing.T) {
+		f, v, _ := nativeFixture(t, "over-limit", "2.4.3", ",\"limits\":{\"developer_invocations\":1}")
+		out, err := RunSingleTask(t.Context(), StartOptions{Validation: v, StateRoot: v.StateRoot, ParentEnv: f.parentEnv, Native: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.TaskState != state.TaskBlocked || out.Reservations.DeveloperInvocations != 1 || out.Reservations.ReviewerInvocations != 0 {
+			t.Fatalf("hard invocation limit was exceeded: %+v", out)
+		}
+	})
+
+	t.Run("Sol correction handoff survives pause and resumes", func(t *testing.T) {
+		f, v, dir := nativeFixture(t, "sol-handoff-interrupt", "2.4.3", "")
+		first, err := RunPlan(t.Context(), StartOptions{Validation: v, StateRoot: v.StateRoot, ParentEnv: f.parentEnv, Native: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if first.RunStatus != state.RunPaused || first.ApprovedTip != f.head || len(first.ReviewHistory) != 1 || first.ReviewHistory[0].Verdict != state.VerdictChangesRequested {
+			t.Fatalf("pause did not preserve the accepted native handoff: %+v", first)
+		}
+		if first.Reservations.DeveloperInvocations != 1 || first.Reservations.ReviewerInvocations != 1 {
+			t.Fatalf("pause allowed a correction launch before resume: %+v", first.Reservations)
+		}
+		resumed, err := ResumePlan(t.Context(), ResumeOptions{StateRoot: v.StateRoot, RunID: first.RunID, ParentEnv: f.parentEnv, Native: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resumed.RunStatus != state.RunCompleted || len(resumed.Tasks) != 1 || resumed.Tasks[0].State != state.TaskApproved || resumed.ApprovedTip == f.head {
+			t.Fatalf("resumed correction did not complete: %+v", resumed)
+		}
+		files, err := filepath.Glob(filepath.Join(dir, "prompt-*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		foundHandoff := false
+		for _, path := range files {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(data), "regression_tests: check alpha") {
+				foundHandoff = true
+			}
+		}
+		if !foundHandoff {
+			t.Fatal("resumed fresh developer prompt did not receive the persisted complete handoff")
+		}
+	})
+}
+
+func TestNativePauseRequestHelper(t *testing.T) {
+	if os.Getenv("DOIT_TEST_PAUSE_HELPER") != "1" {
+		return
+	}
+	root := os.Getenv("DOIT_TEST_STATE_ROOT")
+	entries, err := os.ReadDir(filepath.Join(root, "runs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID := ""
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		snapshot, loadErr := state.Load(root, entry.Name())
+		if loadErr == nil && snapshot.RunStatus == state.RunRunning {
+			if runID != "" {
+				t.Fatalf("expected one running fixture, found multiple")
+			}
+			runID = snapshot.RunID
+		}
+	}
+	if runID == "" {
+		t.Fatal("running fixture was not visible to pause helper")
+	}
+	if _, err := state.RequestPause(root, runID); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func copySessionMismatch(sessions map[string]string, id string) bool {
