@@ -1330,3 +1330,25 @@ func TestCodexSchemaFilesArePinned(t *testing.T) {
 		t.Fatalf("developer schema is not JSON: %v", err)
 	}
 }
+
+func TestCodexChangesRequestedIgnoresBlockReason(t *testing.T) {
+	// This matches the sanitized MVP-14 Sol response shape: a valid correction
+	// verdict and complete handoff, with extra prose in the otherwise unused
+	// block_reason field.
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(validReviewVerdict("alpha", "op-000201", "cand-abc", "changes_requested")), &payload); err != nil {
+		t.Fatal(err)
+	}
+	payload["block_reason"] = "The blocking correction must be completed before approval."
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verdict, _, blockReason, findings, _, handoff, err := validateReviewVerdict(raw, "alpha", "op-000201", "cand-abc", 1)
+	if err != nil {
+		t.Fatalf("valid changes_requested verdict was rejected: %v", err)
+	}
+	if verdict != "changes_requested" || blockReason != "" || len(findings) != 1 || handoff.Defects == "" {
+		t.Fatalf("normalized verdict = %q, block reason %q, findings %+v, handoff %+v", verdict, blockReason, findings, handoff)
+	}
+}

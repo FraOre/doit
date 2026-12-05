@@ -1474,6 +1474,12 @@ func validateReviewVerdict(raw []byte, taskID, opID, candidate string, criteriaC
 	if len(blockReason) > 1024 {
 		return "", "", "", nil, nil, Handoff{}, fmt.Errorf("payload: block_reason: exceeds 1 KiB")
 	}
+	// Some compatible Codex models add explanatory prose to block_reason on
+	// changes_requested. It has no workflow meaning for a non-blocked verdict,
+	// so normalize it away instead of spending another paid review turn.
+	if verdict != "blocked" {
+		blockReason = ""
+	}
 	// Findings.
 	fRaw, err := arrayStrict(fields["findings"], "findings")
 	if err != nil {
@@ -1636,18 +1642,12 @@ func validateReviewVerdict(raw []byte, taskID, opID, candidate string, criteriaC
 		if blocking != 0 {
 			return "", "", "", nil, nil, Handoff{}, fmt.Errorf("payload: verdict: approved must not contain blocking findings")
 		}
-		if strings.TrimSpace(blockReason) != "" {
-			return "", "", "", nil, nil, Handoff{}, fmt.Errorf("payload: block_reason: must be empty when verdict is approved")
-		}
 		if !handoffEmpty {
 			return "", "", "", nil, nil, Handoff{}, fmt.Errorf("payload: correction_handoff: must be empty when verdict is approved")
 		}
 	case "changes_requested":
 		if blocking == 0 {
 			return "", "", "", nil, nil, Handoff{}, fmt.Errorf("payload: verdict: changes_requested requires at least one blocking finding")
-		}
-		if strings.TrimSpace(blockReason) != "" {
-			return "", "", "", nil, nil, Handoff{}, fmt.Errorf("payload: block_reason: must be empty when verdict is changes_requested")
 		}
 		if !handoffComplete {
 			return "", "", "", nil, nil, Handoff{}, fmt.Errorf("payload: correction_handoff: changes_requested requires a complete handoff")

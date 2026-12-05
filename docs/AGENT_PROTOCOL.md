@@ -253,9 +253,14 @@ semantic checks. The provider-facing schema uses a small common subset.
 
 | Verdict | Additional validation |
 | --- | --- |
-| `approved` | Zero blocking findings, an empty block reason, and empty handoff fields. |
-| `changes_requested` | At least one blocking finding with concrete evidence and actionable correction, an empty block reason, and all six handoff fields nonblank. |
+| `approved` | Zero blocking findings and empty handoff fields. Any supplied block reason is discarded. |
+| `changes_requested` | At least one blocking finding with concrete evidence and actionable correction, and all six handoff fields nonblank. Any supplied block reason is discarded. |
 | `blocked` | A nonblank owner-level or external impediment in block reason and empty handoff fields. Brief findings can supplement it. |
+
+`block_reason` affects workflow only for `blocked`. The review prompt asks for
+an empty value on `approved` and `changes_requested`; the Codex adapter
+normalizes a nonempty value on either verdict to empty so compatible models
+do not spend another review turn on irrelevant explanatory text.
 
 Bind exact task, operation and commit values to the active review intent.
 Require a nonblank summary, stable unique finding IDs, nonblank evidence and

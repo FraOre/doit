@@ -225,6 +225,7 @@ func BuildReviewPrompt(task validate.Task, opID, taskParent, candidate string, g
 		}
 	}
 	p.b.WriteString("Return exactly one review verdict JSON object per the embedded schema (version, task_id, operation_id, candidate_commit, verdict, summary, block_reason, findings, decisions, correction_handoff).\n")
+	p.b.WriteString("Use block_reason only for verdict=blocked: provide a nonblank reason then, and an empty string for approved or changes_requested.\n")
 	fmt.Fprintf(&p.b, "Mandatory verification passed. Gates passed: %d.\n", gateCount)
 	if strings.TrimSpace(gateEvidence) != "" {
 		p.optional("Gate details:\n", gateEvidence)

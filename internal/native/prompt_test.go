@@ -56,7 +56,7 @@ func TestReviewPromptCarriesConstraintsAndPriorFindings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"preserve the API", "verify:check passed", "prior blocking finding", "Block only concrete defects", "Put minor defects", "Approve when no blocking defect remains"} {
+	for _, want := range []string{"preserve the API", "verify:check passed", "prior blocking finding", "Block only concrete defects", "Put minor defects", "Approve when no blocking defect remains", "Use block_reason only for verdict=blocked"} {
 		if !strings.Contains(p, want) {
 			t.Fatalf("review prompt missing %q", want)
 		}
