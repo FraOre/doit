@@ -35,10 +35,12 @@ Commands
   init            Create a private local configuration template
   validate        Validate a plan and print approval inputs
   start           Start an approved run with native execution
+  logs            Inspect normalized run events without taking the writer lock
   status          Inspect a run without taking the writer lock
   pause           Request a pause at the next durable boundary
   stop            Request cancellation and a stopped run
   resume          Resume a paused or interrupted run
+  report          Render run and per-task outcomes without inference
 `
 
 const helpHelpUsage = "Usage: doit help [COMMAND]\n"
@@ -88,6 +90,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runValidate(globalStateDir, rest[1:], stdout, stderr)
 	case "start":
 		return runStart(globalStateDir, rest[1:], stdout, stderr)
+	case "logs":
+		return runLogs(globalStateDir, rest[1:], stdout, stderr)
 	case "status":
 		return runStatus(globalStateDir, rest[1:], stdout, stderr)
 	case "pause":
@@ -96,6 +100,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runStop(globalStateDir, rest[1:], stdout, stderr)
 	case "resume":
 		return runResume(globalStateDir, rest[1:], stdout, stderr)
+	case "report":
+		return runReport(globalStateDir, rest[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n", rest[0])
 		return 2
@@ -127,6 +133,9 @@ func runHelp(args []string, stdout, stderr io.Writer) int {
 	case "start":
 		fmt.Fprint(stdout, startUsage)
 		return 0
+	case "logs":
+		fmt.Fprint(stdout, logsUsage)
+		return 0
 	case "status":
 		fmt.Fprint(stdout, statusUsage)
 		return 0
@@ -138,6 +147,9 @@ func runHelp(args []string, stdout, stderr io.Writer) int {
 		return 0
 	case "resume":
 		fmt.Fprint(stdout, resumeUsage)
+		return 0
+	case "report":
+		fmt.Fprint(stdout, reportUsage)
 		return 0
 	default:
 		fmt.Fprintf(stderr, "unknown help topic %q\n", args[0])

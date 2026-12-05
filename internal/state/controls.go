@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	controlPauseFile = "control-pause.json"
-	controlStopFile  = "control-stop.json"
+	controlPauseFile   = "control-pause.json"
+	controlStopFile    = "control-stop.json"
+	writerIdentityFile = "writer.active"
 )
 
 // ErrControlInapplicable reports a control request for a run that cannot be
@@ -64,6 +65,67 @@ func WriterActive(root string) bool {
 	}
 	_ = unlockExclusive(f)
 	return false
+}
+
+// WriterActiveFor reports whether the active state-root writer owns the
+// requested run. The stable lock remains the authority; the atomically
+// replaced identity sidecar only distinguishes which run holds it.
+func WriterActiveFor(root, runID string) bool {
+	if err := ValidateRunID(runID); err != nil {
+		return false
+	}
+	canon, err := CanonicalRoot(root)
+	if err != nil {
+		return false
+	}
+	f, err := os.OpenFile(LockPath(canon), os.O_RDWR, 0o600)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if err := tryLockExclusive(f); err == nil {
+		_ = unlockExclusive(f)
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join(canon, writerIdentityFile))
+	return err == nil && string(data) == runID
+}
+
+// setWriterIdentity publishes the lock holder's run ID atomically. It is
+// diagnostic metadata only; flock continues to determine writer ownership.
+func setWriterIdentity(lock *os.File, runID string) error {
+	path := filepath.Join(filepath.Dir(lock.Name()), writerIdentityFile)
+	fail := func(err error) error {
+		// The lock is still held by the caller. If publication fails, remove
+		// any older run ID so readers do not mistake it for this lock holder.
+		_ = os.Remove(path)
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".writer-active-*")
+	if err != nil {
+		return fail(err)
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return fail(err)
+	}
+	if _, err := tmp.WriteString(runID); err != nil {
+		tmp.Close()
+		return fail(err)
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return fail(err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fail(err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fail(err)
+	}
+	return nil
 }
 
 // ReadControlRequests returns the bound generations for queued pause and stop

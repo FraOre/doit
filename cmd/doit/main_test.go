@@ -16,7 +16,7 @@ import (
 )
 
 func TestVersionAndHelp(t *testing.T) {
-	topHelp := "Usage: doit <command>\n\nCommands\n  help [COMMAND]  Show help\n  version         Show the doit version\n  init            Create a private local configuration template\n  validate        Validate a plan and print approval inputs\n  start           Start an approved run with native execution\n  status          Inspect a run without taking the writer lock\n  pause           Request a pause at the next durable boundary\n  stop            Request cancellation and a stopped run\n  resume          Resume a paused or interrupted run\n"
+	topHelp := "Usage: doit <command>\n\nCommands\n  help [COMMAND]  Show help\n  version         Show the doit version\n  init            Create a private local configuration template\n  validate        Validate a plan and print approval inputs\n  start           Start an approved run with native execution\n  logs            Inspect normalized run events without taking the writer lock\n  status          Inspect a run without taking the writer lock\n  pause           Request a pause at the next durable boundary\n  stop            Request cancellation and a stopped run\n  resume          Resume a paused or interrupted run\n  report          Render run and per-task outcomes without inference\n"
 	tests := []struct {
 		name       string
 		args       []string
@@ -31,10 +31,12 @@ func TestVersionAndHelp(t *testing.T) {
 		{name: "help init prints usage", args: []string{"help", "init"}, wantStatus: 0, wantStdout: "Usage: doit [--state-dir DIR] init [--repo DIR] [--config FILE]\n"},
 		{name: "help validate prints usage", args: []string{"help", "validate"}, wantStatus: 0, wantStdout: "Usage: doit [--state-dir DIR] validate --plan FILE [--repo DIR] [--config FILE] [--base REV] [--json]\n"},
 		{name: "help start prints usage", args: []string{"help", "start"}, wantStatus: 0, wantStdout: "Usage: doit [--state-dir DIR] start --plan FILE --approve DIGEST [--repo DIR] [--config FILE] [--base REV]\n"},
+		{name: "help logs prints usage", args: []string{"help", "logs"}, wantStatus: 0, wantStdout: "Usage: doit [--state-dir DIR] logs RUN_ID [--task ID] [--follow] [--json]\n"},
 		{name: "help status prints usage", args: []string{"help", "status"}, wantStatus: 0, wantStdout: "Usage: doit [--state-dir DIR] status RUN_ID [--json]\n"},
 		{name: "help pause prints usage", args: []string{"help", "pause"}, wantStatus: 0, wantStdout: "Usage: doit [--state-dir DIR] pause RUN_ID\n"},
 		{name: "help stop prints usage", args: []string{"help", "stop"}, wantStatus: 0, wantStdout: "Usage: doit [--state-dir DIR] stop RUN_ID\n"},
 		{name: "help resume prints usage", args: []string{"help", "resume"}, wantStatus: 0, wantStdout: "Usage: doit [--state-dir DIR] resume RUN_ID [--recover retry|block]\n"},
+		{name: "help report prints usage", args: []string{"help", "report"}, wantStatus: 0, wantStdout: "Usage: doit [--state-dir DIR] report RUN_ID [--json]\n"},
 		{name: "version prints dev", args: []string{"version"}, wantStatus: 0, wantStdout: "doit dev\n"},
 		{name: "unknown help topic", args: []string{"help", "unknown"}, wantStatus: 2, wantStderr: "unknown"},
 		{name: "help version extra", args: []string{"help", "version", "extra"}, wantStatus: 2, wantStderr: "extra"},

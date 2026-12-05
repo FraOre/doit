@@ -280,6 +280,9 @@ func CreateRunWithHooks(root string, appr Approval, hooks FileHooks) (*Writer, e
 		lockF.Close()
 		return nil, err
 	}
+	// This identity only helps read-only log followers. flock remains the
+	// authority, so diagnostic metadata failure must not block execution.
+	_ = setWriterIdentity(lockF, runID)
 	w := &Writer{root: canon, runID: runID, lock: lockF, Hooks: hooks.withDefaults(), confirmed: map[uint64]bool{}}
 	// Phase 2 (serialized by the lock): the winner establishes durability
 	// for ancestor entries a racing creator may have installed.
@@ -361,6 +364,8 @@ func CreateRunWithHooks(root string, appr Approval, hooks FileHooks) (*Writer, e
 		return nil, fmt.Errorf("state: cannot synchronize state root: %w", err)
 	}
 	w.snap = snap
+	// Best-effort run creation event; the snapshot remains authoritative.
+	_ = w.AppendEvent("run", "", 0, "created", "")
 	return w, nil
 }
 
@@ -393,6 +398,9 @@ func Acquire(root, runID string) (*Writer, error) {
 		lockF.Close()
 		return nil, err
 	}
+	// This identity only helps read-only log followers. flock remains the
+	// authority, so diagnostic metadata failure must not block recovery.
+	_ = setWriterIdentity(lockF, runID)
 	w := &Writer{root: canon, runID: runID, lock: lockF, Hooks: defaultHooks(), confirmed: map[uint64]bool{}}
 	snap, err := loadFrom(canon, runID)
 	if err != nil {
@@ -418,6 +426,10 @@ func Acquire(root, runID string) (*Writer, error) {
 	}
 	w.snap = snap
 	w.ownedAfter = snap.OpSeqHighWater
+	// A crash may have left a partial trailing event record. Truncate it
+	// before handing out the writer so resumed writes never append onto a
+	// fragment. Best-effort: the snapshot remains authoritative.
+	_, _ = truncatePartialEvents(eventsPathFor(canon, runID))
 	return w, nil
 }
 
@@ -602,7 +614,9 @@ func (w *Writer) ReconcileOperation(seq uint64, detail string, attestedAction ..
 		}
 		return err
 	}
+	prevEv := w.snap
 	w.snap = next
+	emitSaveEvents(w, prevEv, next)
 	return nil
 }
 
@@ -1250,7 +1264,9 @@ func (w *Writer) Save(next Snapshot) error {
 		}
 		return err
 	}
+	prev := w.snap
 	w.snap = cloneSnapshot(next)
+	emitSaveEvents(w, prev, next)
 	return nil
 }
 
@@ -1704,6 +1720,8 @@ func (w *Writer) SettleAttestedInterruption(seq uint64, action, detail, cleanupD
 		}
 		return err
 	}
+	prevEv := w.snap
 	w.snap = next
+	emitSaveEvents(w, prevEv, next)
 	return nil
 }

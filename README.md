@@ -69,17 +69,19 @@ direct integration with AI provider APIs.
 
 ## Available CLI
 
-The CLI is implemented with stable help, version, validate, start, status,
-pause, stop and resume output:
+The CLI is implemented with stable help, version, validate, start, logs,
+status, pause, stop, resume and report output:
 
     doit help
     doit version
     doit [--state-dir DIR] validate --plan FILE [--repo DIR] [--config FILE] [--base REV] [--json]
     doit [--state-dir DIR] start --plan FILE --approve DIGEST [--repo DIR] [--config FILE] [--base REV]
+    doit [--state-dir DIR] logs RUN_ID [--task ID] [--follow] [--json]
     doit [--state-dir DIR] status RUN_ID [--json]
     doit [--state-dir DIR] pause RUN_ID
     doit [--state-dir DIR] stop RUN_ID
     doit [--state-dir DIR] resume RUN_ID [--recover retry|block]
+    doit [--state-dir DIR] report RUN_ID [--json]
 
 Start revalidates the digest, enforces writer exclusivity and the root
 launch fence, durably creates the run, prints its ID before execution, and
@@ -124,6 +126,48 @@ integrity failure returns 1 with the durable paused disposition and repair
 guidance. Recovery tracks measured active time and conservative uncertainty
 debits separately and enforces both.
 
+Report reads the persisted snapshot and referenced result artifacts without
+taking the writer lock and without inference or subprocess launches. It
+renders run and per-task dispositions, blocking and waiting reasons, gate
+and review outcomes, recorded decisions, bounded sanitized findings, role
+counters and partial-or-unknown token coverage, and timing. Run active wall
+time counts concurrent work once, per-task active time counts only that
+task's working phases, summed process time adds managed process durations
+(and can exceed run active time when work overlaps), and elapsed wall time
+includes intentional pauses. Summed process time includes only subprocess
+results with persisted process and process group identities; native preflight,
+publication and recovered task-active measurements are excluded. Incomplete
+process measurements are reported as partial or unavailable. Incomplete
+active measurements stay marked with `active_time_incomplete` and
+conservative enforcement debits stay in
+`uncertain_budget_ms`; tasks that never started report `active_ms: unknown`
+(null in JSON) instead of a misleading zero. One UTC clock sample backs a
+nonterminal report; terminal elapsed time freezes at the last update.
+
+Report exposes the pinned base commit, the private Git path, the approved
+ref (`refs/heads/doit-approved`) and the filesystem-verified checkpoint.
+Only a verified tip is shown as `approved_commit`; a candidate or an
+inconsistent tip is never presented as approved and the report names a hold
+or blocked disposition with a safe next action.
+
+Inspect a checkpoint without modifying the source repository:
+
+    git --git-dir <private_git_path> rev-parse --verify refs/heads/doit-approved
+    git --git-dir <private_git_path> show <approved_commit> --stat
+    git --git-dir <private_git_path> log --oneline -5 refs/heads/doit-approved
+
+Manually import the approved tip into a scratch branch of a disposable
+clone (never fetch directly into the source checkout without review):
+
+    git fetch '<private_git_path>' <approved_commit>:refs/heads/imported-approved
+    git show imported-approved --stat
+
+The report prints the exact shell-quoted fetch command using the verified
+checkpoint object ID, so it remains bound to that checkpoint if the approved
+ref later moves. Copy that command. Repair the private approved ref before
+any manual import when the report shows `approved_commit: unverified` or a
+hold disposition.
+
 Credential-free CI runs formatting, vet, tests and build on Linux and
 macOS.
 
@@ -131,11 +175,9 @@ macOS.
 
 The following commands describe the intended user interface.
 They are not implemented yet (except `help`, `version`, `validate`,
-`start`, `status`, `pause`, `stop` and `resume` above).
+`start`, `logs`, `status`, `pause`, `stop`, `resume` and `report` above).
 
     doit init
-    doit logs
-    doit report
 
 ## Planned Workflow
 

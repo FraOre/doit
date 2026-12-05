@@ -219,6 +219,35 @@ is the MVP path to start that work with a fresh context. Provider or budget
 pauses follow the rules in the
 [workflow contract](IMPLEMENTATION_PLAN.md#execution-contract).
 
+### Logs and event stream
+
+Each run owns an append-only, owner-only `events.jsonl` file in its run
+directory. The snapshot, operation result artifacts and publication
+transaction stay authoritative; events are a normalized projection emitted
+through the writer path. The writer holds the state-root lock while
+appending one JSON object per line terminated by newline, then fsyncs.
+Kinds are `run`, `task` and `operation`. Each record carries `version: 1`,
+`seq` (monotonic per run starting at 1), RFC 3339 UTC `time`, `run_id`,
+`task_id` (empty for run-level events), `operation_id` (`op-000000` form or
+empty), `kind`, `reason_code` and bounded sanitized `detail` (at most 1024
+bytes, single line, control characters replaced). Detail never carries
+prompts, environment values, provider transcripts, auth data, session
+identifiers, process identities or workspace paths; when safe redaction is
+unavailable the writer emits a normalized reason code with an empty detail.
+A crash may leave a partial trailing record without its newline. Readers
+skip it, still print the complete prefix, and report the skip on stderr
+without touching JSON stdout. A resumed writer truncates a partial tail
+before appending and derives the next sequence from the durable prefix, so
+it never appends onto a fragment or replays a sequence misleadingly.
+`logs` is read-only and scoped to the run: it never takes the writer lock
+and never mutates state. `--task` keeps only matching `task_id` events in
+both modes. `--follow` prints new complete records and exits when the
+writer goes away or the run quiesces (`paused`, terminal statuses),
+including before a later run reuses the same state root. Runs predating
+event logging have no stream and are reported explicitly on stderr with an
+empty stdout. Reader resource use is bounded: oversized files, lines and
+histories fail closed.
+
 | Exit | Meaning |
 | --- | --- |
 | `0` | Command succeeded, or execution completed with all tasks approved. |
@@ -245,10 +274,15 @@ operation sequence. Keep stdout machine-readable in JSON mode.
 `active_ms` is measured active controller wall time through the durable
 snapshot, counted once even when operations overlap. Per-task active duration
 counts its own working phases and excludes waits for shared lead or
-integration resources. `active_process_ms` sums managed process durations and
-can exceed `active_ms` when work overlaps. `elapsed_ms` includes pauses and
-runs from workflow start to completion, stop, failure, or the `as_of` time for
-a nonterminal run.
+integration resources. `active_process_ms` sums only evidenced developer,
+review and verification subprocess durations; it excludes native preflight,
+publication and recovered task-active measurements. A persisted process PID
+and process group ID must back each summed duration. It can exceed `active_ms`
+when work overlaps. If process timing evidence is incomplete, expose the
+measured partial total with `active_process_time_incomplete`; use null when no
+process measurement is available. `elapsed_ms` includes pauses and runs from
+workflow start to completion, stop, failure, or the `as_of` time for a
+nonterminal run.
 Use one UTC clock sample per nonterminal report. Apply the same definitions
 to tasks from first activation and use null for timing on tasks that have
 never started. When recovery has incomplete active timing, set
@@ -256,7 +290,9 @@ never started. When recovery has incomplete active timing, set
 as `uncertain_budget_ms`, separately from measured time.
 
 Status and reports mask session identifiers and omit raw prompts, process
-environments and auth data. Status exposes aggregate input/output totals and
+environments and auth data. Report redacts known persisted session identifiers
+and explicitly selected environment values from rendered free-form excerpts
+before truncation. Status exposes aggregate input/output totals and
 unknown counts by role. Its usage scope, baseline, turn evidence, and quota
 fields are counts that do not return provider scope, model, or session
 identifiers. An incomplete role meter is partial or unknown and pauses before
