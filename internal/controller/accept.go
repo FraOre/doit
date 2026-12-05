@@ -153,7 +153,7 @@ func (p *planExecution) accept(id string, task *scheduledTask) error {
 	if err := p.collect(); err != nil {
 		return err
 	}
-	if p.hold != "" || p.ctx.Err() != nil {
+	if p.checkControls() || p.hold != "" || p.ctx.Err() != nil {
 		return p.err
 	}
 	if !p.verifyTip() {
@@ -177,7 +177,7 @@ func (p *planExecution) accept(id string, task *scheduledTask) error {
 		p.integrityHold("process_uncertain: " + gates.failureDetail)
 		return nil
 	}
-	if p.ctx.Err() != nil {
+	if p.hold != "" || p.ctx.Err() != nil {
 		return nil
 	}
 	if !gates.passed {
@@ -221,14 +221,31 @@ func (p *planExecution) review(id string, task *scheduledTask, candidate, parent
 		if p.hold != "" || p.ctx.Err() != nil || !p.verifyTip() {
 			return p.err
 		}
+		if p.checkControls() {
+			return nil
+		}
 		snap := p.w.Snapshot()
 		cur := taskSnapshot(&snap, id)
 		reviewHead := cur.ReviewHead
+		var gateEvidence string
+		if p.native != nil {
+			var recs []InvocationRecord
+			for _, seq := range gates {
+				for _, rec := range p.invocations {
+					if rec.Seq == seq {
+						recs = append(recs, rec)
+						break
+					}
+				}
+			}
+			gateEvidence = formatGateEvidence(recs)
+		}
 		task.clock.startTask()
 		review, err := runReviewTurn(p.ctx, &runReviewArgs{
 			w: p.w, store: p.store, runner: process.New(), task: task.task, taskID: id,
 			candidate: candidate, taskParent: parent, attempt: attempt, parentEnv: p.env,
-			reviewer: task.reviewer, independent: cur.Implementer == "lead", reviewHead: &reviewHead, clocks: task.clock,
+			reviewer: task.reviewer, native: p.native, independent: cur.Implementer == "lead", reviewHead: &reviewHead, clocks: task.clock,
+			gateCount: len(gates), gateEvidence: gateEvidence,
 		})
 		task.clock.stopTask()
 		if err != nil {
@@ -266,6 +283,9 @@ func (p *planExecution) review(id string, task *scheduledTask, candidate, parent
 			if err := p.save(snap); err != nil {
 				return err
 			}
+			if p.checkControls() {
+				return nil
+			}
 			task.clock.startTask()
 			err := publishApproved(p.ctx, p.w, p.store, task.task, id, candidate, parent, gates, review.reviewSeq, attempt, task.clock, p.env)
 			task.clock.stopTask()
@@ -278,6 +298,9 @@ func (p *planExecution) review(id string, task *scheduledTask, candidate, parent
 }
 
 func (p *planExecution) leadCorrection(id string, task *scheduledTask) error {
+	if p.checkControls() {
+		return nil
+	}
 	snap := p.w.Snapshot()
 	if snap.Reservations.LeadCorrections[id] >= p.limits.TechnicalLeadCorrections {
 		return p.block(id, "limit_reached: lead corrections exhausted")
@@ -303,14 +326,22 @@ func (p *planExecution) leadCorrection(id string, task *scheduledTask) error {
 	}
 	if inv != nil {
 		defer inv.cancel()
-		start := time.Now()
-		pres, runErr, startErr := runManaged(inv.ctx, p.w, args.runner, inv.spec)
-		if startErr != nil {
-			return startErr
-		}
-		out, err = settleImplementation(args, inv, pres, runErr, time.Since(start).Milliseconds())
-		if err != nil {
-			return err
+		if p.native != nil {
+			start := time.Now()
+			out, err = settleNativeImplementation(args, inv, start)
+			if err != nil {
+				return err
+			}
+		} else {
+			start := time.Now()
+			pres, runErr, startErr := runManaged(inv.ctx, p.w, args.runner, inv.spec)
+			if startErr != nil {
+				return startErr
+			}
+			out, err = settleImplementation(args, inv, pres, runErr, time.Since(start).Milliseconds())
+			if err != nil {
+				return err
+			}
 		}
 	}
 	return p.implementationOutcome(id, task, out)
@@ -410,6 +441,17 @@ func (p *planExecution) finish() error {
 			snap = p.w.Snapshot()
 		}
 	}
+	p.checkControls()
+	snap = p.w.Snapshot()
+	if isStopHold(p.hold) {
+		snap.RunStatus, snap.StopReason = state.RunStopped, "stop requested by operator"
+		if snap.HasUnresolvedExecution() {
+			snap.RunStatus = state.RunPaused
+		} else {
+			snap.PendingPublication = nil
+		}
+		return p.saveDisposition(snap)
+	}
 	switch {
 	case p.hold != "":
 		snap.RunStatus, snap.StopReason = state.RunPaused, boundedText(p.hold, 4096)
@@ -435,5 +477,13 @@ func (p *planExecution) finish() error {
 			}
 		}
 	}
-	return p.save(snap)
+	return p.saveDisposition(snap)
+}
+
+func (p *planExecution) saveDisposition(snap state.Snapshot) error {
+	if err := p.save(snap); err != nil {
+		return err
+	}
+	state.ClearControlRequests(snap.Approval.StateRoot, snap.RunID)
+	return nil
 }

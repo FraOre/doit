@@ -40,12 +40,13 @@ const (
 // Reviewers select the deterministic execution backend for continuation.
 // A nil backend means continuation needs an execution backend that is
 // unavailable: reconciliation and settlement still run, but the run stays
-// paused with a durable hold.
+// paused with a durable hold. Native selects the supervised native adapters.
 type ResumeOptions struct {
 	StateRoot  string
 	RunID      string
 	Recover    RecoverMode
 	ParentEnv  []string
+	Native     bool
 	Developers map[string]*FakeDeveloper
 	Reviewers  map[string]*FakeReviewer
 	// Single-task convenience for tests exercising one task.
@@ -255,6 +256,9 @@ func verifiedTip(snap state.Snapshot) string {
 }
 
 func hasBackend(opts ResumeOptions, snap state.Snapshot) bool {
+	if opts.Native {
+		return true
+	}
 	for _, task := range snap.Approval.Plan.Tasks {
 		cur := taskSnapshot(&snap, task.ID)
 		if cur != nil && (cur.State == state.TaskApproved || cur.State == state.TaskBlocked) {
@@ -710,6 +714,9 @@ func continueResumed(ctx context.Context, w *state.Writer, opts ResumeOptions, n
 		env: opts.ParentEnv, order: order, tasks: make(map[string]*scheduledTask),
 		running: make(map[uint64]developerJob), resumed: true,
 	}
+	// A new controller generation retires stale pause/stop requests bound to
+	// the previous writer. Stop still wins among current-generation requests.
+	state.ClearStaleControlRequests(snap.Approval.StateRoot, snap.RunID, snap.Generation)
 	p.ctx, p.cancel = context.WithCancel(ctx)
 	defer p.cancel()
 	p.ctx = context.WithValue(p.ctx, planContextKey{}, p)
@@ -718,6 +725,9 @@ func continueResumed(ctx context.Context, w *state.Writer, opts ResumeOptions, n
 	p.clock = runClock
 	p.clock.plan = p
 	p.events = make(chan developerEvent, 2*min(len(order), limits.ConcurrentDevelopers))
+	if opts.Native {
+		go controlWatcher(p.ctx, p.cancel, snap.Approval.StateRoot, snap.RunID, snap.Generation)
+	}
 	gateOffsets := make(map[string]int)
 	gateOffset := 0
 	for _, approvedTask := range snap.Approval.Plan.Tasks {
@@ -809,12 +819,27 @@ func continueResumed(ctx context.Context, w *state.Writer, opts ResumeOptions, n
 		out.BackendUnavailable = out.StopReason
 		return out, nil
 	}
+	if opts.Native && p.hold == "" && p.ctx.Err() == nil && !p.checkControls() {
+		if err := p.preflightNative(resumeValidationResult(w.Snapshot())); err != nil {
+			return nil, err
+		}
+		if p.hold != "" {
+			if err := p.finish(); err != nil {
+				return nil, err
+			}
+			final := w.Snapshot()
+			return &ResumeOutcome{
+				RunID: final.RunID, RunStatus: final.RunStatus,
+				ApprovedTip: verifiedTip(final), StopReason: final.StopReason, Tasks: final.Tasks,
+			}, nil
+		}
+	}
 	runErr := p.run()
 	if runErr != nil {
 		p.cancel()
 	}
 	p.drain()
-	if runErr != nil {
+	if runErr != nil && p.hold == "" && !errors.Is(runErr, context.Canceled) && !errors.Is(runErr, context.DeadlineExceeded) {
 		return nil, runErr
 	}
 	if err := p.collect(); err != nil {

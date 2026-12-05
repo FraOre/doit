@@ -141,52 +141,64 @@ type nativeRequest struct {
 	criteria                                 int
 	deadline                                 time.Duration
 	parentEnv                                []string
+	privateDir                               string
 }
 
 func (n *nativeAgents) run(ctx context.Context, w *state.Writer, runner *process.Runner, seq uint64, key string, req nativeRequest) (nativeTurn, error) {
-	runID, opID := w.RunID(), FormatOpID(seq)
-	if req.dev {
-		return observeNative(ctx, w, seq, key, true, req.resumeID, func(ctx context.Context, onStart func(int), observe func(string) error) nativeTurn {
-			result, err := opencode.Run(ctx, runner, n.developer, opencode.Request{
-				RunID: runID, TaskID: req.taskID, OpID: opID, Purpose: "develop", WorkDir: req.dir,
-				Prompt: req.prompt, ResumeSessionID: req.resumeID, Deadline: req.deadline, ParentEnv: req.parentEnv, OnStart: onStart,
-			}, n.evidence.OpenCodeCaps, observe)
-			return nativeTurn{
-				started: result.Started, invalid: result.InvalidPayload,
-				uncertain: nativeCleanup(runner, result.Started, result.Cleanup, err),
-				session:   result.SessionID, outcome: result.Outcome, summary: result.Summary, reason: result.BlockReason,
-				kind: result.ErrorKind, detail: nativeDetail(result.Detail, err), cleanupDetail: result.CleanupDetail,
-				input: result.Usage.InputTokens, output: result.Usage.OutputTokens, cached: result.Usage.CachedTokens,
-			}
-		})
+	runID := w.RunID()
+	if !req.dev {
+		privateDir, err := native.CodexPrivateDir(state.RunDir(w.Snapshot().Approval.StateRoot, runID), FormatOpID(seq))
+		if err != nil {
+			return nativeTurn{}, err
+		}
+		req.privateDir = privateDir
 	}
-	privateDir, err := native.CodexPrivateDir(state.RunDir(w.Snapshot().Approval.StateRoot, runID), opID)
-	if err != nil {
-		return nativeTurn{}, err
+	var guard func(func() error) error
+	if p, _ := ctx.Value(planContextKey{}).(*planExecution); p != nil {
+		guard = p.guardStart
+	}
+	return observeNative(ctx, w, seq, key, !req.review, req.resumeID, func(ctx context.Context, onStart func(int), observe func(string) error) nativeTurn {
+		return n.launch(ctx, runner, runID, seq, req, onStart, observe, guard)
+	})
+}
+
+func (n *nativeAgents) launch(ctx context.Context, runner *process.Runner, runID string, seq uint64, req nativeRequest, onStart func(int), observe func(string) error, guard func(func() error) error) nativeTurn {
+	opID := FormatOpID(seq)
+	if req.dev {
+		result, err := opencode.Run(ctx, runner, n.developer, opencode.Request{
+			RunID: runID, TaskID: req.taskID, OpID: opID, Purpose: "develop", WorkDir: req.dir,
+			Prompt: req.prompt, ResumeSessionID: req.resumeID, Deadline: req.deadline, ParentEnv: req.parentEnv,
+			OnStart: onStart, StartGuard: guard,
+		}, n.evidence.OpenCodeCaps, observe)
+		return nativeTurn{
+			started: result.Started, invalid: result.InvalidPayload,
+			uncertain: nativeCleanup(runner, result.Started, result.Cleanup, err),
+			session:   result.SessionID, outcome: result.Outcome, summary: result.Summary, reason: result.BlockReason,
+			kind: result.ErrorKind, detail: nativeDetail(result.Detail, err), cleanupDetail: result.CleanupDetail,
+			input: result.Usage.InputTokens, output: result.Usage.OutputTokens, cached: result.Usage.CachedTokens,
+		}
 	}
 	purpose := codex.PurposeImplement
 	if req.review {
 		purpose = codex.PurposeReview
 	}
-	return observeNative(ctx, w, seq, key, !req.review, req.resumeID, func(ctx context.Context, onStart func(int), observe func(string) error) nativeTurn {
-		result, err := codex.Run(ctx, runner, n.reviewer, codex.Request{
-			RunID: runID, TaskID: req.taskID, OpID: opID, Purpose: purpose, WorkDir: req.dir, PrivateDir: privateDir,
-			Prompt: req.prompt, ResumeSessionID: req.resumeID, CandidateCommit: req.candidate, CriteriaCount: req.criteria,
-			Deadline: req.deadline, ParentEnv: req.parentEnv, OnStart: onStart,
-		}, n.evidence.CodexCaps, observe)
-		findings := make([]Finding, 0, len(result.Findings))
-		for _, finding := range result.Findings {
-			findings = append(findings, Finding(finding))
-		}
-		return nativeTurn{
-			started: result.Started, invalid: result.InvalidPayload,
-			uncertain: nativeCleanup(runner, result.Started, result.Cleanup, err),
-			session:   result.SessionID, outcome: result.Outcome, verdict: result.Verdict, summary: result.Summary, reason: result.BlockReason,
-			kind: result.ErrorKind, detail: nativeDetail(result.Detail, err), cleanupDetail: result.CleanupDetail,
-			input: result.Usage.InputTokens, output: result.Usage.OutputTokens, cached: result.Usage.CachedTokens,
-			handoff: Handoff(result.Correction), findings: findings, decisions: result.Decisions,
-		}
-	})
+	result, err := codex.Run(ctx, runner, n.reviewer, codex.Request{
+		RunID: runID, TaskID: req.taskID, OpID: opID, Purpose: purpose, WorkDir: req.dir, PrivateDir: req.privateDir,
+		Prompt: req.prompt, ResumeSessionID: req.resumeID, CandidateCommit: req.candidate, CriteriaCount: req.criteria,
+		Deadline: req.deadline, ParentEnv: req.parentEnv, OnStart: onStart, StartGuard: guard,
+	}, n.evidence.CodexCaps, observe)
+	findings := make([]Finding, 0, len(result.Findings))
+	for _, finding := range result.Findings {
+		findings = append(findings, Finding(finding))
+	}
+	return nativeTurn{
+		started: result.Started, invalid: result.InvalidPayload,
+		uncertain: nativeCleanup(runner, result.Started, result.Cleanup, err),
+		session:   result.SessionID, outcome: result.Outcome, verdict: result.Verdict, summary: result.Summary, reason: result.BlockReason,
+		kind: result.ErrorKind, detail: nativeDetail(result.Detail, err), cleanupDetail: result.CleanupDetail,
+		input: result.Usage.InputTokens, output: result.Usage.OutputTokens, cached: result.Usage.CachedTokens,
+		handoff: Handoff(result.Correction), findings: findings, decisions: result.Decisions,
+	}
 }
 
 func nativeDetail(detail string, err error) string {
@@ -210,11 +222,20 @@ func observeNative(ctx context.Context, w *state.Writer, seq uint64, key string,
 	sessions := make(chan string)
 	ack := make(chan error, 1)
 	done := make(chan nativeTurn, 1)
+	p, _ := ctx.Value(planContextKey{}).(*planExecution)
+	var events <-chan developerEvent
+	if p != nil {
+		events = p.events
+	}
 	go func() {
-		done <- launch(ctx, func(pid int) { started <- pid }, func(id string) error {
+		turn := launch(ctx, func(pid int) { started <- pid }, func(id string) error {
 			sessions <- id
 			return <-ack
 		})
+		if turn.uncertain && p != nil {
+			p.closeAdmissions()
+		}
+		done <- turn
 	}()
 	var saveErr, identityErr error
 	saveStart := func(pid int) {
@@ -238,31 +259,12 @@ func observeNative(ctx context.Context, w *state.Writer, seq uint64, key string,
 		select {
 		case pid := <-started:
 			saveStart(pid)
+		case event := <-events:
+			p.consume(event)
 		case id := <-sessions:
 			drainStart()
 			if saveErr == nil {
-				snap := w.Snapshot()
-				implIDs, reviewIDs := collectImplSessions(snap.Sessions), collectReviewSessions(snap.Sessions)
-				switch {
-				case snap.CurrentOperation.Seq != seq || snap.CurrentOperation.PID == 0:
-					identityErr = fmt.Errorf("session observed without matching process intent")
-				case !validSessionID(id) || (resumeID != "" && resumeID != id):
-					identityErr = fmt.Errorf("session does not match the requested identity")
-				case implementation && (reviewIDs[id] || (resumeID == "" && implIDs[id])):
-					identityErr = fmt.Errorf("implementation session was already used")
-				case !implementation && (implIDs[id] || (resumeID == "" && reviewIDs[id])):
-					identityErr = fmt.Errorf("review session was already used")
-				default:
-					snap.Revision++
-					snap.CurrentOperation.SessionID = id
-					snap.Sessions[key] = id
-					if implementation {
-						recordImplSession(snap.Sessions, id)
-					} else {
-						recordReviewSession(snap.Sessions, id)
-					}
-					saveErr = w.Save(snap)
-				}
+				identityErr, saveErr = saveNativeSession(w, seq, key, implementation, resumeID, id)
 			}
 			if saveErr != nil {
 				cancel()
@@ -275,20 +277,48 @@ func observeNative(ctx context.Context, w *state.Writer, seq uint64, key string,
 			if saveErr != nil {
 				return turn, saveErr
 			}
-			observed := w.Snapshot().CurrentOperation.SessionID
-			if identityErr != nil {
-				turn.kind, turn.detail = "protocol", shortMsg(identityErr)
-			} else if turn.kind == "" && (observed == "" || turn.session != observed) {
-				turn.kind, turn.detail = "protocol", "native session was not durably observed"
-			}
-			turn.session = observed
+			turn.confirmSession(w.Snapshot().FindOperation(seq).SessionID, identityErr)
 			return turn, nil
 		}
 	}
 }
 
+func saveNativeSession(w *state.Writer, seq uint64, key string, implementation bool, resumeID, id string) (identityErr, saveErr error) {
+	snap := w.Snapshot()
+	op := snap.FindOperation(seq)
+	implIDs, reviewIDs := collectImplSessions(snap.Sessions), collectReviewSessions(snap.Sessions)
+	switch {
+	case op == nil || op.PID == 0:
+		return fmt.Errorf("session observed without matching process intent"), nil
+	case !validSessionID(id) || (resumeID != "" && resumeID != id):
+		return fmt.Errorf("session does not match the requested identity"), nil
+	case implementation && (reviewIDs[id] || (resumeID == "" && implIDs[id])):
+		return fmt.Errorf("implementation session was already used"), nil
+	case !implementation && (implIDs[id] || (resumeID == "" && reviewIDs[id])):
+		return fmt.Errorf("review session was already used"), nil
+	}
+	snap.Revision++
+	op.SessionID = id
+	snap.Sessions[key] = id
+	if implementation {
+		recordImplSession(snap.Sessions, id)
+	} else {
+		recordReviewSession(snap.Sessions, id)
+	}
+	return nil, w.Save(snap)
+}
+
+func (t *nativeTurn) confirmSession(observed string, identityErr error) {
+	if identityErr != nil {
+		t.kind, t.detail = "protocol", shortMsg(identityErr)
+	} else if t.kind == "" && (observed == "" || t.session != observed) {
+		t.kind, t.detail = "protocol", "native session was not durably observed"
+	}
+	t.session = observed
+}
+
 func (t nativeTurn) record(snap *state.Snapshot, result *state.Result, record *InvocationRecord) (hold, blocked string) {
-	op := snap.CurrentOperation
+	op := snap.FindOperation(result.Seq)
 	result.PID, result.PGID, result.Native = op.PID, op.PGID, op.Native
 	result.SessionID, record.SessionID = t.session, t.session
 	result.InputTokens, result.OutputTokens, result.CachedTokens = t.input, t.output, t.cached
@@ -433,16 +463,23 @@ func canonicalSelector(path string) (string, error) {
 }
 
 func settleNativeImplementation(a *runImplArgs, invocation *implementationProcess, start time.Time) (*runImplOut, error) {
-	out := &runImplOut{}
-	seq := invocation.seq
-	turn, err := a.native.run(invocation.ctx, a.w, a.runner, seq, invocation.key, nativeRequest{
+	turn, err := a.native.run(invocation.ctx, a.w, a.runner, invocation.seq, invocation.key, nativeImplementationRequest(a, invocation))
+	if err != nil {
+		return nil, err
+	}
+	return recordNativeImplementation(a, invocation, turn, time.Since(start).Milliseconds())
+}
+
+func nativeImplementationRequest(a *runImplArgs, invocation *implementationProcess) nativeRequest {
+	return nativeRequest{
 		dev: invocation.role == state.RoleDeveloper, taskID: a.taskID, dir: invocation.spec.Dir,
 		prompt: invocation.prompt, deadline: invocation.deadline, resumeID: invocation.resumeID, parentEnv: a.parentEnv,
-	})
-	if err != nil {
-		return out, err
 	}
-	duration := time.Since(start).Milliseconds()
+}
+
+func recordNativeImplementation(a *runImplArgs, invocation *implementationProcess, turn nativeTurn, duration int64) (*runImplOut, error) {
+	out := &runImplOut{}
+	seq := invocation.seq
 	out.record = InvocationRecord{
 		Seq: seq, Role: invocation.role, Phase: invocation.phase, Deadline: invocation.deadline,
 		ResumeID: invocation.resumeID, Model: invocation.model, DurationMs: duration,
@@ -467,6 +504,11 @@ func settleNativeImplementation(a *runImplArgs, invocation *implementationProces
 		result.Detail = turn.summary
 	case turn.outcome == "ready":
 		result.Passed, out.record.Passed, result.Detail = true, true, turn.summary
+		if a.clocks.plan != nil {
+			task := taskSnapshot(&snap, a.taskID)
+			task.Attempt = fmt.Sprintf("a%d", seq)
+			task.WaitReason = "integration_lane"
+		}
 	default:
 		out.pauseReason = "native_incompatible: unexpected implementation outcome"
 		result.Detail = out.pauseReason

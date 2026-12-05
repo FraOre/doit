@@ -65,13 +65,18 @@ type StartOptions struct {
 	Native bool
 	// ReportNativePreflight reports durable compatibility evidence before paid work.
 	ReportNativePreflight func(native.PreflightResult)
-	Validation            *validate.Result
-	StateRoot             string
-	ParentEnv             []string
-	Developer             *FakeDeveloper
-	Reviewer              *FakeReviewer
-	Developers            map[string]*FakeDeveloper
-	Reviewers             map[string]*FakeReviewer
+	// OnRunCreated reports the durable run ID before execution so an
+	// operator can inspect from another terminal.
+	OnRunCreated func(runID string)
+	Validation   *validate.Result
+	StateRoot    string
+	ParentEnv    []string
+	Developer    *FakeDeveloper
+	Reviewer     *FakeReviewer
+	Developers   map[string]*FakeDeveloper
+	Reviewers    map[string]*FakeReviewer
+	// Now overrides the wall clock for deterministic budget tests.
+	Now func() time.Time
 }
 
 func sessionKey(role, taskID string) string {

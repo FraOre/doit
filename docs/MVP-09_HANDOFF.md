@@ -90,3 +90,16 @@ integration checks. Use the existing supervised smoke as native evidence
 and obtain explicit owner authorization before any paid dogfooding run.
 Leave `logs`, `report`, expanded usage reporting, and release validation to
 their approved milestones.
+
+## Acceptance review
+
+MVP-09 is ready for owner-authorized dogfooding. The public CLI regression
+held two fake native developers active together at the configured limit.
+Pause and resume published both tasks to the private approved ref with
+the original two developer reservations and no change to the source HEAD.
+Stop and SIGTERM each settled both active turns. The focused scheduler,
+review-capacity, uncertain-cleanup, and native session regressions passed.
+
+Retain the full suite, race testing, Docker and Linux verification for
+the integration or release gates. The [roadmap backlog](ROADMAP.md#post-mvp-backlog)
+tracks the deferred control diagnostics and test improvements.

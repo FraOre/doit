@@ -45,14 +45,18 @@ type scheduledTask struct {
 type developerEvent struct {
 	seq        uint64
 	pid        int
+	session    string
+	ack        chan error
+	native     *nativeTurn
 	completion processCompletion
 	elapsed    time.Duration
 	finished   time.Time
 }
 
 type developerJob struct {
-	args       *runImplArgs
-	invocation *implementationProcess
+	args        *runImplArgs
+	invocation  *implementationProcess
+	identityErr error
 }
 
 // All state writes and decisions run on the calling goroutine, including
@@ -75,11 +79,14 @@ type planExecution struct {
 	launchMu     sync.Mutex
 	launchClosed bool
 	resumed      bool
+	native       *nativeAgents
+	nowFn        func() time.Time
 }
 
 // RunPlan executes approved inputs through the simulated multi-task controller.
 // Each task can supply its own fake scripts. Single-task callers may use the
-// original Developer and Reviewer options.
+// original Developer and Reviewer options. When Native is set the supervised
+// native adapters drive implementation and review instead of fakes.
 func RunPlan(ctx context.Context, opts StartOptions) (*PlanOutcome, error) {
 	order, err := acceptanceOrder(opts.Validation)
 	if err != nil {
@@ -88,7 +95,7 @@ func RunPlan(ctx context.Context, opts StartOptions) (*PlanOutcome, error) {
 	res := opts.Validation
 	p := &planExecution{
 		env: opts.ParentEnv, order: order, tasks: make(map[string]*scheduledTask),
-		running: make(map[uint64]developerJob),
+		running: make(map[uint64]developerJob), nowFn: opts.Now,
 	}
 	offset := 0
 	devScripts, reviewScripts := map[*FakeDeveloper]bool{}, map[*FakeReviewer]bool{}
@@ -101,6 +108,14 @@ func RunPlan(ctx context.Context, opts StartOptions) (*PlanOutcome, error) {
 			if lead == nil {
 				lead = opts.Reviewer
 			}
+		}
+		if opts.Native {
+			if dev != nil || lead != nil {
+				return nil, fmt.Errorf("controller: native execution does not use fake scripts")
+			}
+			p.tasks[task.ID] = &scheduledTask{task: copyTask(task), gateOffset: offset}
+			offset += len(task.Verification)
+			continue
 		}
 		if dev == nil || lead == nil || devScripts[dev] || reviewScripts[lead] {
 			return nil, fmt.Errorf("controller: task %s requires its own fake developer and reviewer scripts", task.ID)
@@ -121,19 +136,35 @@ func RunPlan(ctx context.Context, opts StartOptions) (*PlanOutcome, error) {
 		return nil, err
 	}
 	defer p.w.Close()
+	// The writer stays held for the foreground run so another terminal can
+	// inspect via lock-free reads and queue generation-bound controls.
+	// Only public native runs carry the marker; fake scheduler tests reuse
+	// the fake backend on resume.
+	if opts.Native {
+		state.MarkNativeRun(canon, p.w.RunID())
+	}
+	if opts.OnRunCreated != nil {
+		opts.OnRunCreated(p.w.RunID())
+	}
 	ctx, p.cancel = context.WithCancel(ctx)
 	defer p.cancel()
 	p.ctx = context.WithValue(ctx, planContextKey{}, p)
 
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	snap := p.w.Snapshot()
 	p.limits = approvalLimits(snap)
 	p.limits.ConcurrentDevelopers = max(1, p.limits.ConcurrentDevelopers)
 	p.clock = newActiveClocks(0, 0)
 	p.clock.plan = p
+	p.clock.now = nowFn
+	p.clock.runStart = nowFn()
 	p.events = make(chan developerEvent, 2*min(len(order), p.limits.ConcurrentDevelopers))
 	for _, task := range res.Plan.Tasks {
 		clock := newActiveClocks(0, 0)
-		clock.runStart, clock.now, clock.plan = p.clock.runStart, p.clock.now, p
+		clock.runStart, clock.now, clock.plan = p.clock.runStart, nowFn, p
 		p.tasks[task.ID].clock = clock
 		snap.Tasks = append(snap.Tasks, state.TaskState{ID: task.ID, State: state.TaskPending, Implementer: "developer"})
 	}
@@ -142,8 +173,40 @@ func RunPlan(ctx context.Context, opts StartOptions) (*PlanOutcome, error) {
 	if err := p.save(snap); err != nil {
 		return nil, err
 	}
+	if opts.Native {
+		go controlWatcher(p.ctx, p.cancel, canon, p.w.RunID(), p.w.Snapshot().Generation)
+	}
+	// A persisted unresolved operation fences all new execution under the
+	// root, including Git setup and preflight probes. Hold without paid
+	// launches instead of failing.
+	if err := p.w.CheckLaunchAllowed(); err != nil {
+		p.hold = "reconciliation_required: another run retains an execution fence"
+		if ferr := p.finish(); ferr != nil {
+			return nil, ferr
+		}
+		return planOutcome(p, p.w.Snapshot()), nil
+	}
 	if err := p.initialize(res, canon); err != nil {
+		if errors.Is(err, state.ErrFenced) {
+			p.hold = "reconciliation_required: another run retains an execution fence"
+			if ferr := p.finish(); ferr != nil {
+				return nil, ferr
+			}
+			return planOutcome(p, p.w.Snapshot()), nil
+		}
 		return nil, err
+	}
+	if opts.Native && p.hold == "" && p.ctx.Err() == nil && !p.checkControls() {
+		if err := p.preflightNative(res); err != nil {
+			return nil, err
+		}
+		if p.hold != "" {
+			if err := p.finish(); err != nil {
+				return nil, err
+			}
+			snap = p.w.Snapshot()
+			return planOutcome(p, snap), nil
+		}
 	}
 	err = p.run()
 	if err != nil {
@@ -284,6 +347,10 @@ func (p *planExecution) initialize(res *validate.Result, canon string) error {
 
 func (p *planExecution) run() error {
 	for p.hold == "" && p.err == nil && p.ctx.Err() == nil {
+		p.checkControls()
+		if p.hold != "" || p.ctx.Err() != nil {
+			break
+		}
 		if err := p.collect(); err != nil {
 			return err
 		}
@@ -329,12 +396,23 @@ func (p *planExecution) run() error {
 			if s := taskSnapshot(&snap, head); s.State == state.TaskCorrecting && s.Attempt == "" {
 				continue
 			}
+			// A pending pause leaves an in-flight gate's deadline in force:
+			// gates run through checkControls without cancellation, so a
+			// quiescent run with no runnable phase pauses instead of erroring
+			// when controls are pending.
+			if p.checkControls() && p.hold != "" {
+				break
+			}
 			return fmt.Errorf("controller: eligible task %s has no runnable phase", head)
 		}
 		select {
 		case event := <-p.events:
 			p.consume(event)
 		case <-p.ctx.Done():
+		case <-time.After(50 * time.Millisecond):
+			// Poll generation-bound controls while waiting for developer
+			// completions so pause stops new launches and stop cancels
+			// every active managed operation promptly.
 		}
 	}
 	return p.err
@@ -426,10 +504,14 @@ func (p *planExecution) implementationArgs(snap *state.Snapshot, task *scheduled
 		w: p.w, store: p.store, runner: process.New(), task: task.task, taskID: task.task.ID,
 		implementer: cur.Implementer, parentEnv: p.env, dev: task.developer, clocks: task.clock,
 		lastHandoff: task.handoff, lastGateFailure: cur.GateFailure, generation: cur.WorktreeGeneration,
+		native: p.native,
 	}
 }
 
 func (p *planExecution) launchDeveloper(id string, task *scheduledTask) error {
+	if p.checkControls() {
+		return nil
+	}
 	snap := p.w.Snapshot()
 	if snap.Reservations.DeveloperAttempts[id] >= p.limits.DevelopmentAttempts {
 		cur := taskSnapshot(&snap, id)
@@ -464,6 +546,10 @@ func (p *planExecution) launchDeveloper(id string, task *scheduledTask) error {
 		task.clock.stopTask()
 		return err
 	}
+	if p.checkControls() {
+		task.clock.stopTask()
+		return nil
+	}
 	snap = p.w.Snapshot()
 	args := p.implementationArgs(&snap, task)
 	inv, outcome, err := prepareImplementation(p.ctx, args, true)
@@ -476,18 +562,36 @@ func (p *planExecution) launchDeveloper(id string, task *scheduledTask) error {
 	}
 	task.inFlight = true
 	p.running[inv.seq] = developerJob{args: args, invocation: inv}
-	inv.spec.OnStart = func(pid int) { p.events <- developerEvent{seq: inv.seq, pid: pid} }
-	inv.spec.StartGuard = p.guardStart
-	go func() {
-		start := time.Now()
-		result, err := args.runner.Run(inv.ctx, inv.spec)
-		p.observeCleanup(result, err)
-		finished := p.clock.now()
-		p.events <- developerEvent{
-			seq: inv.seq, completion: processCompletion{result, err}, elapsed: time.Since(start), finished: finished,
-		}
-	}()
+	runID := p.w.RunID()
+	go p.runDeveloper(runID, args, inv)
 	return nil
+}
+
+func (p *planExecution) runDeveloper(runID string, args *runImplArgs, inv *implementationProcess) {
+	start := time.Now()
+	onStart := func(pid int) { p.events <- developerEvent{seq: inv.seq, pid: pid} }
+	event := developerEvent{seq: inv.seq}
+	if args.native == nil {
+		spec := inv.spec
+		spec.OnStart, spec.StartGuard = onStart, p.guardStart
+		result, err := args.runner.Run(inv.ctx, spec)
+		p.observeCleanup(result, err)
+		event.completion = processCompletion{result, err}
+	} else {
+		observe := func(id string) error {
+			ack := make(chan error, 1)
+			p.events <- developerEvent{seq: inv.seq, session: id, ack: ack}
+			return <-ack
+		}
+		turn := args.native.launch(inv.ctx, args.runner, runID, inv.seq, nativeImplementationRequest(args, inv), onStart, observe, p.guardStart)
+		if turn.uncertain {
+			p.closeAdmissions()
+		}
+		event.native = &turn
+	}
+	event.finished = p.clock.now()
+	event.elapsed = time.Since(start)
+	p.events <- event
 }
 
 func (p *planExecution) consume(event developerEvent) {
@@ -511,6 +615,20 @@ func (p *planExecution) consume(event developerEvent) {
 		p.fail(fmt.Errorf("controller: no durable intent for operation %d", event.seq))
 		return
 	}
+	if event.ack != nil {
+		if p.err == nil {
+			var saveErr error
+			job.identityErr, saveErr = saveNativeSession(p.w, event.seq, job.invocation.key, true, job.invocation.resumeID, event.session)
+			p.running[event.seq] = job
+			p.fail(saveErr)
+		}
+		if p.err != nil {
+			event.ack <- p.err
+		} else {
+			event.ack <- job.identityErr
+		}
+		return
+	}
 	delete(p.running, event.seq)
 	id := job.args.taskID
 	task := p.tasks[id]
@@ -522,7 +640,14 @@ func (p *planExecution) consume(event developerEvent) {
 	if p.err != nil {
 		return
 	}
-	out, err := settleImplementation(job.args, job.invocation, event.completion.result, event.completion.err, event.elapsed.Milliseconds())
+	var out *runImplOut
+	var err error
+	if event.native != nil {
+		event.native.confirmSession(p.w.Snapshot().FindOperation(event.seq).SessionID, job.identityErr)
+		out, err = recordNativeImplementation(job.args, job.invocation, *event.native, event.elapsed.Milliseconds())
+	} else {
+		out, err = settleImplementation(job.args, job.invocation, event.completion.result, event.completion.err, event.elapsed.Milliseconds())
+	}
 	if err != nil {
 		p.fail(err)
 		return

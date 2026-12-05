@@ -95,6 +95,9 @@ func runGateSuite(ctx context.Context, a *runGateArgs) (*runGateOut, error) {
 	}
 	out := &runGateOut{}
 	for i, gate := range a.task.Verification {
+		if ctx.Err() != nil || (a.clocks.plan != nil && a.clocks.plan.checkControls()) {
+			return out, nil
+		}
 		command := fmt.Sprintf("gate %s command %q cwd %q", gate.Name, gate.Argv, gate.Cwd)
 		dir, err := gateDirectory(verifyPath, gate.Cwd)
 		if err != nil {

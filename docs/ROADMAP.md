@@ -110,6 +110,11 @@ Potential future features:
   paid execution.
 - Advanced quota scheduling.
 - Cross-project workflow management.
+- Foreground control diagnostics. Distinguish the controller for a specific
+  run when a different run holds the state-root lock. Surface unknown native
+  version warnings from preflight evidence in public start and resume.
+- Strengthen the existing gate-deadline and quota-pause tests with
+  synchronization barriers and explicit remaining-budget assertions.
 
 Post-MVP features must be prioritized using real usage evidence.
 

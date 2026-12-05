@@ -141,7 +141,8 @@ type Request struct {
 	Deadline  time.Duration
 	ParentEnv []string
 	// OnStart observes the paid subprocess only, after any metadata lookup.
-	OnStart func(pid int)
+	OnStart    func(pid int)
+	StartGuard func(start func() error) error
 }
 
 // Observer synchronously records the first trustworthy session ID during the
@@ -1941,6 +1942,7 @@ func Run(ctx context.Context, runner *process.Runner, cfg Config, req Request, c
 		}
 	}
 	spec.OnStart = req.OnStart
+	spec.StartGuard = req.StartGuard
 	pres, runErr := runner.Run(runCtx, spec)
 	out.Started = pres.Started
 	if runErr != nil {
