@@ -539,7 +539,7 @@ func blockTask(w *state.Writer, store *workspace.Store, taskID, reason string, c
 }
 
 func holdApprovedTip(w *state.Writer, taskID, expected string, cause error, clocks *activeClocks) error {
-	if _, err := saveGitIntent(w, taskID, expected, "", "", clocks); err != nil {
+	if _, err := saveGitIntent(w, &state.Operation{TaskID: taskID, TaskParent: expected}, clocks); err != nil {
 		return err
 	}
 	return integrityHold(w, taskID, "approved tip integrity: "+shortMsg(cause), clocks)
@@ -715,6 +715,11 @@ func prepareImplementation(ctx context.Context, a *runImplArgs, background bool)
 	resumeID := ""
 	if policy == "reuse" {
 		resumeID = snap.Sessions[key]
+	}
+	if a.clocks.plan != nil && a.clocks.plan.resumed && policy == "reuse" {
+		if err := verifyRecoveredSession(snap, a.taskID, phaseFor(a.implementer), key, devPath, childEnv, role == state.RoleDeveloper); err != nil {
+			return nil, &runImplOut{blocked: true, blockReason: err.Error()}, nil
+		}
 	}
 	if resumeID != "" && collectReviewSessions(snap.Sessions)[resumeID] {
 		return nil, &runImplOut{blocked: true, blockReason: "session_unverified: implementation resume uses a review session"}, nil

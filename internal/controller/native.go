@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"maps"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -321,6 +321,16 @@ func checkNativeResume(snap state.Snapshot, launch *state.NativeSession) error {
 	if launch.ResumeID == "" {
 		return nil
 	}
+	recorded := false
+	for _, sessionID := range snap.Sessions {
+		if sessionID == launch.ResumeID {
+			recorded = true
+			break
+		}
+	}
+	if !recorded {
+		return fmt.Errorf("session_unverified: session is not recorded in the approved run")
+	}
 	for i := len(snap.ResultRefs) - 1; i >= 0; i-- {
 		r, err := state.LoadResult(snap.Approval.StateRoot, snap.RunID, snap.ResultRefs[i])
 		if err != nil {
@@ -329,12 +339,97 @@ func checkNativeResume(snap state.Snapshot, launch *state.NativeSession) error {
 		if r.SessionID != launch.ResumeID || r.Native == nil {
 			continue
 		}
-		if r.Native.Workspace != launch.Workspace || !maps.Equal(r.Native.StoreSelectors, launch.StoreSelectors) {
+		if !sameNativeContext(r.Native, launch) {
 			return fmt.Errorf("session_unverified: native workspace or profile selectors changed")
 		}
 		return nil
 	}
 	return fmt.Errorf("session_unverified: no durable native session evidence for resume")
+}
+
+// A resumed fake adapter exercises the same persisted native context checks
+// without executing or preflighting a provider.
+func verifyRecoveredSession(snap state.Snapshot, taskID, phase, key, path string, env []string, developer bool) error {
+	id := snap.Sessions[key]
+	kind := state.OpDevelop
+	if phase == phaseName(false) || phase == phaseName(true) {
+		kind = state.OpReview
+	}
+	var fakeMatch, interruptedNative bool
+	for i := len(snap.ResultRefs) - 1; i >= 0; i-- {
+		r, err := state.LoadResult(snap.Approval.StateRoot, snap.RunID, snap.ResultRefs[i])
+		if err != nil {
+			return fmt.Errorf("session_unverified: cannot read durable session evidence")
+		}
+		if r.TaskID != taskID || r.Kind != kind {
+			continue
+		}
+		if r.Phase == "attested-interruption" && id != "" && r.SessionID == id && r.Native != nil {
+			interruptedNative = true
+		}
+		if r.Phase != phase {
+			continue
+		}
+		if r.Native == nil {
+			// A deterministic backend also records task- and role-bound
+			// session results. Only those can corroborate its reuse IDs.
+			fakeMatch = fakeMatch || (id != "" && validSessionID(id) && r.SessionID == id)
+			continue
+		}
+		if id == "" || !validSessionID(id) || r.SessionID != id {
+			return fmt.Errorf("session_unverified: required session is missing or differs from its durable role evidence")
+		}
+		launch, err := nativeSession(r.Native.AdapterVersion, path, id, env, developer)
+		if err != nil || !sameNativeContext(r.Native, launch) {
+			return fmt.Errorf("session_unverified: native workspace or profile selectors changed")
+		}
+		return nil
+	}
+	if id != "" && (!fakeMatch || interruptedNative) {
+		return fmt.Errorf("session_unverified: no durable result for the recorded task and role session")
+	}
+	return nil
+}
+
+func sameNativeContext(recorded, launch *state.NativeSession) bool {
+	return recorded.AdapterVersion == launch.AdapterVersion &&
+		sameCanonicalPath(recorded.Workspace, launch.Workspace) &&
+		sameCanonicalSelectors(recorded.StoreSelectors, launch.StoreSelectors)
+}
+
+func sameCanonicalPath(a, b string) bool {
+	if a == "" || b == "" || !filepath.IsAbs(a) || !filepath.IsAbs(b) {
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(b)
+	return err == nil && filepath.Clean(resolved) == filepath.Clean(a)
+}
+
+func sameCanonicalSelectors(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for key, av := range a {
+		bv, ok := b[key]
+		if !ok || !filepath.IsAbs(av) || !filepath.IsAbs(bv) {
+			return false
+		}
+		bv, err := canonicalSelector(bv)
+		if err != nil || filepath.Clean(av) != bv {
+			return false
+		}
+	}
+	return true
+}
+
+func canonicalSelector(path string) (string, error) {
+	clean := filepath.Clean(path)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return filepath.Clean(resolved), nil
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	return clean, nil
 }
 
 func settleNativeImplementation(a *runImplArgs, invocation *implementationProcess, start time.Time) (*runImplOut, error) {

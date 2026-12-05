@@ -24,9 +24,10 @@ type runGateArgs struct {
 	parentEnv  []string
 	// attempt scopes the verification checkout per implementation attempt,
 	// so the same commit sealed from different attempts gets fresh checkouts.
-	attempt    string
-	clocks     *activeClocks
-	gateOffset int
+	attempt       string
+	clocks        *activeClocks
+	gateOffset    int
+	freshCheckout bool
 }
 
 type runGateOut struct {
@@ -45,7 +46,8 @@ func runGateSuite(ctx context.Context, a *runGateArgs) (*runGateOut, error) {
 	snap.Revision++
 	for i := range snap.Tasks {
 		if snap.Tasks[i].ID == a.taskID {
-			snap.Tasks[i].Candidate = a.candidate
+			snap.Tasks[i].Candidate, snap.Tasks[i].TaskParent, snap.Tasks[i].Attempt = a.candidate, a.taskParent, a.attempt
+			snap.Tasks[i].GateOpSeqs, snap.Tasks[i].ReviewOpSeq = nil, 0
 			snap.Tasks[i].State = state.TaskVerifying
 			snap.Tasks[i].WaitReason = ""
 		}
@@ -55,13 +57,19 @@ func runGateSuite(ctx context.Context, a *runGateArgs) (*runGateOut, error) {
 		return nil, err
 	}
 	lim := approvalLimits(snap)
-	seq, err := runGitIntent(w, a.taskID, a.taskParent, a.candidate, a.attempt, a.clocks)
+	checkout := a.attempt
+	if a.freshCheckout {
+		checkout = fmt.Sprintf("v%d", snap.OpSeqHighWater+1)
+	}
+	seq, err := runBoundGitIntent(w, &state.Operation{
+		TaskID: a.taskID, TaskParent: a.taskParent, Candidate: a.candidate, Attempt: a.attempt, VerificationCheckout: checkout,
+	}, a.clocks)
 	if err != nil {
 		return nil, err
 	}
 	start := time.Now()
 	workCtx, cancelWork, git := a.clocks.gitContext(ctx, w, lim)
-	verifyPath, err := a.store.EnsureVerify(workCtx, a.taskID, a.candidate, a.attempt, a.parentEnv)
+	verifyPath, err := a.store.EnsureVerify(workCtx, a.taskID, a.candidate, checkout, a.parentEnv)
 	cancelWork()
 	if git.err != nil {
 		return nil, git.err

@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -527,8 +528,10 @@ func (w *Writer) ReconcileResult(seq uint64) error {
 // uncertain to confirmed cleanup: the persisted intent, its binding and
 // its reservation stay untouched, the matching result artifact is
 // re-validated, and the supplied proof is recorded in the same atomic
-// revision. The writer must be free of durability uncertainty.
-func (w *Writer) ReconcileOperation(seq uint64, detail string) error {
+// revision. A supplied operator action keeps the operation fenced until
+// its disposition is persisted. The writer must be free of durability
+// uncertainty.
+func (w *Writer) ReconcileOperation(seq uint64, detail string, attestedAction ...string) error {
 	if w.lock == nil {
 		return fmt.Errorf("state: writer is closed")
 	}
@@ -569,6 +572,12 @@ func (w *Writer) ReconcileOperation(seq uint64, detail string) error {
 	next.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	next.operation(seq).Cleanup = CleanupConfirmed
 	next.operation(seq).CleanupDetail = detail
+	if len(attestedAction) != 0 {
+		if len(attestedAction) != 1 || (attestedAction[0] != "retry" && attestedAction[0] != "block") {
+			return fmt.Errorf("state: invalid attested action")
+		}
+		next.operation(seq).AttestedAction = attestedAction[0]
+	}
 	if err := validateSnapshot(next); err != nil {
 		return err
 	}
@@ -688,6 +697,33 @@ func addedOperation(prev, next Snapshot) *Operation {
 }
 
 func checkAllOperationTransitions(root, runID string, prev, next Snapshot) error {
+	if old, pending := prev.PendingPublication, next.PendingPublication; old == nil && pending != nil {
+		if !reflect.DeepEqual(prev.operation(pending.Seq), pending) {
+			return fmt.Errorf("state: pending publication must retain the outgoing attested operation")
+		}
+	} else if old != nil && pending != nil && !reflect.DeepEqual(old, pending) {
+		return fmt.Errorf("state: pending publication binding is immutable")
+	} else if old != nil && pending == nil && next.RunStatus != RunStopped {
+		fresh := addedOperation(prev, next)
+		if fresh == nil {
+			for _, task := range next.Tasks {
+				if task.ID == old.TaskID && task.State == TaskBlocked {
+					return checkActiveOperationTransitions(root, runID, prev, next)
+				}
+			}
+			return fmt.Errorf("state: pending publication requires a replacement intent or a terminal disposition")
+		}
+		if fresh.Kind != OpPublish || fresh.TaskID != old.TaskID || fresh.Attempt != old.Attempt ||
+			fresh.Candidate != old.Candidate || fresh.TaskParent != old.TaskParent ||
+			fresh.ExpectedOld != old.ExpectedOld || fresh.ExpectedNew != old.ExpectedNew ||
+			!slices.Equal(fresh.GateOpSeqs, old.GateOpSeqs) || !uint64PtrEqual(fresh.ReviewOpSeq, old.ReviewOpSeq) {
+			return fmt.Errorf("state: replacement publication changed the original transaction binding")
+		}
+	}
+	return checkActiveOperationTransitions(root, runID, prev, next)
+}
+
+func checkActiveOperationTransitions(root, runID string, prev, next Snapshot) error {
 	if added := addedOperation(prev, next); added != nil {
 		// One allocation per save keeps sequence allocation and its matching
 		// reservation indivisible and easy to recover.
@@ -762,6 +798,9 @@ func uint64PtrEqual(a, b *uint64) bool {
 // reservation, the bound task and role, or the identifying kind, candidate,
 // parent, gate and review references and expected tips.
 func checkSameOperationBinding(prevOp, nextOp *Operation) error {
+	if prevOp.AttestedAction != "" && nextOp.AttestedAction != prevOp.AttestedAction {
+		return fmt.Errorf("state: operation %d must retain its attested action", nextOp.Seq)
+	}
 	if nextOp.Paid != prevOp.Paid || nextOp.Role != prevOp.Role ||
 		nextOp.ReservedInvocation != prevOp.ReservedInvocation ||
 		nextOp.ReservedAttempt != prevOp.ReservedAttempt ||
@@ -786,6 +825,9 @@ func checkSameOperationBinding(prevOp, nextOp *Operation) error {
 	}
 	if nextOp.Attempt != prevOp.Attempt {
 		return fmt.Errorf("state: operation %d must retain its attempt", nextOp.Seq)
+	}
+	if nextOp.VerificationCheckout != prevOp.VerificationCheckout {
+		return fmt.Errorf("state: operation %d must retain its verification checkout", nextOp.Seq)
 	}
 	if nextOp.RunActiveAtIntentMs != prevOp.RunActiveAtIntentMs || nextOp.TaskActiveAtIntentMs != prevOp.TaskActiveAtIntentMs {
 		return fmt.Errorf("state: operation %d must retain its active-time intent baseline", nextOp.Seq)
@@ -958,6 +1000,22 @@ func checkOperationAdvance(root, runID string, prevOp, nextOp *Operation, refs [
 			(prevOp.State == OpCompleted && nextOp.State != OpCompleted) {
 			return fmt.Errorf("state: operation %d cannot move from %s back to %s", prevOp.Seq, prevOp.State, nextOp.State)
 		}
+		if prevOp.AttestedAction == "" && nextOp.AttestedAction != "" {
+			if nextOp.State != OpCompleted || nextOp.Cleanup != CleanupConfirmed {
+				return fmt.Errorf("state: attested action requires completed confirmed cleanup")
+			}
+			result, err := LoadResult(root, runID, nextOp.Seq)
+			if err != nil {
+				return fmt.Errorf("state: attested action lacks its result: %w", err)
+			}
+			if result.Phase == "attested-interruption" {
+				if result.Passed || result.Cleanup != CleanupConfirmed || !strings.HasPrefix(result.Detail, "attested interruption for "+nextOp.AttestedAction+" ") {
+					return fmt.Errorf("state: attested action does not match the interruption result")
+				}
+			} else if result.Cleanup != CleanupUncertain || !strings.Contains(nextOp.CleanupDetail, "operator attested cleanup for "+nextOp.AttestedAction) {
+				return fmt.Errorf("state: attested action does not match cleanup evidence")
+			}
+		}
 	}
 	refSet := map[uint64]bool{}
 	for _, r := range refs {
@@ -976,6 +1034,9 @@ func checkOperationAdvance(root, runID string, prevOp, nextOp *Operation, refs [
 		}
 		if err := operationMatchesResult(prevOp, res); err != nil {
 			return err
+		}
+		if res.Phase == "attested-interruption" && prevOp.AttestedAction == "" {
+			return fmt.Errorf("state: operation %d has no durable attested disposition", prevOp.Seq)
 		}
 		// The outgoing operation stays fenced until cleanup is confirmed:
 		// either the persisted intent already records confirmed cleanup,
@@ -1009,6 +1070,9 @@ func operationMatchesResult(op *Operation, res Result) error {
 	if op.Attempt != "" && res.Attempt != op.Attempt {
 		return fmt.Errorf("state: result %d does not match operation attempt", op.Seq)
 	}
+	if res.VerificationCheckout != op.VerificationCheckout {
+		return fmt.Errorf("state: result %d does not match its verification checkout", op.Seq)
+	}
 	if !nativeSessionEqual(op.Native, res.Native) || (op.Native != nil && (op.SessionID != res.SessionID || op.PID != res.PID || op.PGID != res.PGID)) {
 		return fmt.Errorf("state: result %d does not match the native launch or session evidence", op.Seq)
 	}
@@ -1024,7 +1088,7 @@ func operationMatchesResult(op *Operation, res Result) error {
 // never clears it (see HasUnresolvedExecution). Cleanup preservation is
 // enforced separately when an operation first completes.
 func checkOperationEvidence(root, runID string, snap Snapshot) error {
-	for _, op := range snap.allOperations() {
+	for _, op := range append(snap.allOperations(), snap.PendingPublication) {
 		if op == nil || op.State != OpCompleted {
 			continue
 		}
@@ -1061,6 +1125,9 @@ func checkCompletionPreservation(root, runID string, prevOp, nextOp *Operation) 
 	}
 	if nextOp.Cleanup != res.Cleanup {
 		return fmt.Errorf("state: result %d cleanup %q does not match operation cleanup %q", nextOp.Seq, res.Cleanup, nextOp.Cleanup)
+	}
+	if nextOp.AttestedAction != "" && (res.Phase != "attested-interruption" || res.Passed || res.Cleanup != CleanupConfirmed) {
+		return fmt.Errorf("state: operation %d attested action lacks its matching interruption result", nextOp.Seq)
 	}
 	return nil
 }
@@ -1212,6 +1279,9 @@ func (w *Writer) StoreResult(res Result) error {
 	if w.snapUncertain || w.resUncertain {
 		return fmt.Errorf("state: writer has unresolved durability uncertainty, reconcile first: %w", ErrMaybeVisible)
 	}
+	if res.Phase == "attested-interruption" {
+		return fmt.Errorf("state: attested interruptions require explicit settlement")
+	}
 	if err := validateResult(res); err != nil {
 		return err
 	}
@@ -1343,6 +1413,9 @@ func (w *Writer) CheckOwnedLaunchAllowed(owned []uint64) error {
 				return fmt.Errorf("state: run %s has unresolved execution: %w", e.Name(), ErrFenced)
 			}
 		} else {
+			if snap.RecoveryIntegrityHold {
+				return fmt.Errorf("state: run %s has an unresolved integrity hold: %w", e.Name(), ErrFenced)
+			}
 			seen := map[uint64]bool{}
 			for _, op := range snap.allOperations() {
 				if op == nil {
@@ -1360,7 +1433,7 @@ func (w *Writer) CheckOwnedLaunchAllowed(owned []uint64) error {
 			}
 		}
 		if err := syncDir(RunDir(canon, e.Name()), w.Hooks); err != nil {
-			return fmt.Errorf("state: cannot establish run %s snapshot durability: %w: %w", e.Name(), err, ErrFenced)
+			return fmt.Errorf("state: cannot establish run %s snapshot durability: %w: %w: %w", e.Name(), err, ErrFenced, ErrMaybeVisible)
 		}
 	}
 	return nil
@@ -1404,7 +1477,7 @@ func checkLaunchAllowed(root string, hooks FileHooks) error {
 		// post-rename sync. Establish durability before trusting the
 		// visible snapshot that lifts the fence, even for another run.
 		if err := syncDir(RunDir(canon, e.Name()), hooks); err != nil {
-			return fmt.Errorf("state: cannot establish run %s snapshot durability: %w: %w", e.Name(), err, ErrFenced)
+			return fmt.Errorf("state: cannot establish run %s snapshot durability: %w: %w: %w", e.Name(), err, ErrFenced, ErrMaybeVisible)
 		}
 	}
 	return nil
@@ -1466,4 +1539,156 @@ func PaidReviewIntent(seq uint64, taskID string, allowanceMs int64) *Operation {
 		InFlightAllowanceMs: allowanceMs,
 		State:               OpIntended,
 	}
+}
+
+// SettleAttestedInterruption records an attested interruption for an
+// outstanding intent that has no result artifact. It expresses an
+// interruption without phase success, preserves the original binding and
+// reservation, and obeys result-before-snapshot durability.
+//
+// The operation must be outstanding (intended or started) with no referenced
+// result, or a previously stored attested interruption from an interrupted
+// settlement. The supplied detail must name the attested action (retry or
+// block) and the cleanup proof must be non-empty. Cleanup attestation stays
+// distinct from the original outcome: the new result is Passed=false with
+// confirmed cleanup. On success the operation is marked completed with
+// confirmed cleanup and referenced, but it is left in place for the caller
+// to clear while recording the safe task disposition. A crash between the
+// result write and the snapshot write leaves an orphan attested result that
+// a later settlement can adopt deterministically.
+func (w *Writer) SettleAttestedInterruption(seq uint64, action, detail, cleanupDetail string) error {
+	if w.lock == nil {
+		return fmt.Errorf("state: writer is closed")
+	}
+	if w.snapUncertain || w.resUncertain {
+		return fmt.Errorf("state: writer has unresolved durability uncertainty, reconcile first: %w", ErrMaybeVisible)
+	}
+	if seq == 0 {
+		return fmt.Errorf("state: result seq must be positive")
+	}
+	if action != "retry" && action != "block" {
+		return fmt.Errorf("state: attested action must be retry or block")
+	}
+	if strings.TrimSpace(detail) == "" {
+		return fmt.Errorf("state: attested interruption requires detail")
+	}
+	if strings.TrimSpace(cleanupDetail) == "" {
+		return fmt.Errorf("state: attested interruption requires cleanup proof")
+	}
+	if err := checkText(detail, "attested interruption detail", maxResultDetail); err != nil {
+		return err
+	}
+	if err := checkText(cleanupDetail, "attested cleanup detail", maxCleanupDetail); err != nil {
+		return err
+	}
+	op := w.snap.operation(seq)
+	if op == nil {
+		return fmt.Errorf("state: operation %d is not outstanding", seq)
+	}
+	if op.State == OpCompleted {
+		if op.AttestedAction == action {
+			// Idempotent continuation after the result and snapshot were
+			// durably written but before task disposition completed.
+			return nil
+		}
+		return fmt.Errorf("state: operation %d is already completed", seq)
+	}
+	if w.snap.ReferencesResult(seq) {
+		return fmt.Errorf("state: operation %d already references a result", seq)
+	}
+	res := Result{
+		Version: SnapshotVersion, Seq: seq, RunID: w.runID, Kind: op.Kind,
+		TaskID: op.TaskID, TaskParent: op.TaskParent, Candidate: op.Candidate, Attempt: op.Attempt,
+		VerificationCheckout: op.VerificationCheckout,
+		Passed:               false, Phase: "attested-interruption", Detail: detail,
+		DurationMs: 0, PID: op.PID, PGID: op.PGID, SessionID: op.SessionID, Native: op.Native,
+		GitProcesses: append([]GitProcess(nil), op.GitProcesses...),
+		Cleanup:      CleanupConfirmed, CleanupDetail: cleanupDetail,
+	}
+	if err := validateResult(res); err != nil {
+		return err
+	}
+	if err := operationMatchesResult(op, res); err != nil {
+		return err
+	}
+	path := resultPath(w.root, w.runID, seq)
+	if _, err := os.Lstat(path); err == nil {
+		existing, err := LoadResult(w.root, w.runID, seq)
+		if err != nil {
+			return fmt.Errorf("state: attested interruption %d is unreadable: %w", seq, err)
+		}
+		if existing.Phase != "attested-interruption" || existing.Passed || existing.Cleanup != CleanupConfirmed {
+			return fmt.Errorf("state: result seq %d is immutable: %w", seq, ErrResultExists)
+		}
+		if existing.Detail != detail || existing.CleanupDetail != cleanupDetail {
+			return fmt.Errorf("state: existing attested result does not match action evidence")
+		}
+		if err := operationMatchesResult(op, existing); err != nil {
+			return fmt.Errorf("state: existing attested result does not match operation %d: %w", seq, err)
+		}
+		if err := w.ReconcileResult(seq); err != nil {
+			return err
+		}
+		res = existing
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("state: cannot inspect result %d: %w", seq, err)
+	} else {
+		data, err := json.Marshal(res)
+		if err != nil {
+			return fmt.Errorf("state: cannot encode result: %w", err)
+		}
+		if err := writeFileDurable(ResultsDir(w.root, w.runID), path, data, w.Hooks); err != nil {
+			if errors.Is(err, ErrMaybeVisible) {
+				w.resUncertain = true
+			}
+			return err
+		}
+		if w.confirmed == nil {
+			w.confirmed = map[uint64]bool{}
+		}
+		w.confirmed[seq] = true
+	}
+	next := cloneSnapshot(w.snap)
+	next.Revision++
+	next.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	target := next.operation(seq)
+	target.State = OpCompleted
+	target.Cleanup = CleanupConfirmed
+	target.CleanupDetail = cleanupDetail
+	target.AttestedAction = action
+	if !next.ReferencesResult(seq) {
+		next.ResultRefs = append(next.ResultRefs, seq)
+	}
+	for i := range next.Tasks {
+		if next.Tasks[i].ID == op.TaskID {
+			if next.Tasks[i].LastOperationSeq < seq {
+				next.Tasks[i].LastOperationSeq = seq
+			}
+			break
+		}
+	}
+	if err := validateSnapshot(next); err != nil {
+		return err
+	}
+	if err := checkReservationAdvance(w.snap.Reservations, next.Reservations, op, target); err != nil {
+		return err
+	}
+	if err := checkCompletionPreservation(w.root, w.runID, op, target); err != nil {
+		return err
+	}
+	data, err := json.Marshal(next)
+	if err != nil {
+		return fmt.Errorf("state: cannot encode snapshot: %w", err)
+	}
+	if len(data) > maxSnapshotBytes {
+		return fmt.Errorf("state: snapshot exceeds size bound")
+	}
+	if err := writeFileDurable(RunDir(w.root, w.runID), SnapshotPath(w.root, w.runID), data, w.Hooks); err != nil {
+		if errors.Is(err, ErrMaybeVisible) {
+			w.snapUncertain = true
+		}
+		return err
+	}
+	w.snap = next
+	return nil
 }

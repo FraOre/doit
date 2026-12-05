@@ -4,7 +4,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,7 +14,9 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/FraOre/doit/internal/controller"
 	"github.com/FraOre/doit/internal/native"
+	"github.com/FraOre/doit/internal/state"
 	"github.com/FraOre/doit/internal/validate"
 )
 
@@ -26,12 +30,14 @@ Commands
   version         Show the doit version
   init            Create a private local configuration template
   validate        Validate a plan and print approval inputs
+  resume          Resume a paused or interrupted run
 `
 
 const helpHelpUsage = "Usage: doit help [COMMAND]\n"
 const versionUsage = "Usage: doit version\n"
 const initUsage = "Usage: doit [--state-dir DIR] init [--repo DIR] [--config FILE]\n"
 const validateUsage = "Usage: doit [--state-dir DIR] validate --plan FILE [--repo DIR] [--config FILE] [--base REV] [--json]\n"
+const resumeUsage = "Usage: doit [--state-dir DIR] resume RUN_ID [--recover retry|block]\n"
 
 // run dispatches CLI arguments and reports the process exit status.
 // Success writes only to stdout, invalid usage only to stderr.
@@ -68,6 +74,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runInit(globalStateDir, rest[1:], stdout, stderr)
 	case "validate":
 		return runValidate(globalStateDir, rest[1:], stdout, stderr)
+	case "resume":
+		return runResume(globalStateDir, rest[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown command %q\n", rest[0])
 		return 2
@@ -95,6 +103,9 @@ func runHelp(args []string, stdout, stderr io.Writer) int {
 		return 0
 	case "validate":
 		fmt.Fprint(stdout, validateUsage)
+		return 0
+	case "resume":
+		fmt.Fprint(stdout, resumeUsage)
 		return 0
 	default:
 		fmt.Fprintf(stderr, "unknown help topic %q\n", args[0])
@@ -337,6 +348,10 @@ func runValidate(globalStateDir string, args []string, stdout, stderr io.Writer)
 			f.json = true
 			i++
 		case "--state-dir":
+			if f.stateDir != "" {
+				fmt.Fprintln(stderr, "duplicate --state-dir")
+				return 2
+			}
 			if i+1 >= len(args) {
 				fmt.Fprintln(stderr, "missing value for --state-dir")
 				return 2
@@ -418,6 +433,210 @@ func runValidate(globalStateDir string, args []string, stdout, stderr io.Writer)
 		fmt.Fprintf(stdout, "verification[%d]_sha256: %s\n", i, res.GateSHA256[i])
 	}
 	return 0
+}
+
+// resumeTestBackend injects a deterministic execution backend for tests
+// exercising foreground continuation through the same command path. A nil
+// backend means continuation needs an execution backend that is
+// unavailable: reconciliation and settlement still run, and the run stays
+// paused with a durable hold.
+var resumeTestBackend *resumeBackend
+
+type resumeBackend struct {
+	Developers map[string]*controller.FakeDeveloper
+	Reviewers  map[string]*controller.FakeReviewer
+	Developer  *controller.FakeDeveloper
+	Reviewer   *controller.FakeReviewer
+}
+
+func runResume(globalStateDir string, args []string, stdout, stderr io.Writer) int {
+	stateDir := globalStateDir
+	stateDirSeen := globalStateDir != ""
+	var runID, recoverFlag string
+	runSeen, recoverSeen := false, false
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		switch a {
+		case "--state-dir":
+			if stateDirSeen {
+				fmt.Fprintln(stderr, "duplicate --state-dir")
+				return 2
+			}
+			stateDirSeen = true
+			if i+1 >= len(args) {
+				fmt.Fprintln(stderr, "missing value for --state-dir")
+				return 2
+			}
+			stateDir = args[i+1]
+			i += 2
+		case "--recover":
+			if recoverSeen {
+				fmt.Fprintln(stderr, "duplicate --recover")
+				return 2
+			}
+			recoverSeen = true
+			if i+1 >= len(args) {
+				fmt.Fprintln(stderr, "missing value for --recover")
+				return 2
+			}
+			recoverFlag = args[i+1]
+			if recoverFlag != "retry" && recoverFlag != "block" {
+				fmt.Fprintln(stderr, "invalid --recover value; expected retry or block")
+				return 2
+			}
+			i += 2
+		case "--":
+			i++
+			if i < len(args) {
+				fmt.Fprintf(stderr, "too many arguments %q\n", args[i])
+				return 2
+			}
+		default:
+			if strings.HasPrefix(a, "-") {
+				fmt.Fprintf(stderr, "unknown flag %q\n", a)
+				return 2
+			}
+			if runSeen {
+				fmt.Fprintf(stderr, "too many arguments %q\n", a)
+				return 2
+			}
+			runID, runSeen = a, true
+			i++
+		}
+	}
+	if !runSeen {
+		fmt.Fprintln(stderr, "missing required RUN_ID")
+		return 2
+	}
+	if err := state.ValidateRunID(runID); err != nil {
+		fmt.Fprintln(stderr, "resume: invalid run ID")
+		return 2
+	}
+	resolvedRoot, err := resolveResumeStateRoot(stateDir)
+	if err != nil {
+		fmt.Fprintln(stderr, "resume: cannot resolve state directory")
+		return 2
+	}
+	var mode controller.RecoverMode
+	switch recoverFlag {
+	case "":
+		mode = controller.RecoverNone
+	case "retry":
+		mode = controller.RecoverRetry
+	case "block":
+		mode = controller.RecoverBlock
+	}
+	opts := controller.ResumeOptions{
+		StateRoot: resolvedRoot, RunID: runID, Recover: mode, ParentEnv: os.Environ(),
+	}
+	if resumeTestBackend != nil {
+		opts.Developers = resumeTestBackend.Developers
+		opts.Reviewers = resumeTestBackend.Reviewers
+		opts.Developer = resumeTestBackend.Developer
+		opts.Reviewer = resumeTestBackend.Reviewer
+	}
+	out, err := controller.ResumePlan(context.Background(), opts)
+	integrityFailure := out != nil && errors.Is(err, controller.ErrResumeIntegrity)
+	if err != nil && !integrityFailure {
+		if errors.Is(err, state.ErrLocked) {
+			fmt.Fprintf(stderr, "resume: state root is held by another writer: %s\n", runID)
+			return 6
+		}
+		switch {
+		case errors.Is(err, controller.ErrResumeInapplicable):
+			fmt.Fprintln(stderr, "resume: inapplicable resume")
+			return 6
+		case errors.Is(err, controller.ErrResumeApproval):
+			fmt.Fprintln(stderr, "resume: approval mismatch; inspect approved inputs")
+			return 2
+		default:
+			fmt.Fprintln(stderr, "resume: storage, integrity or internal failure; inspect the local run state")
+		}
+		return 1
+	}
+	switch out.RunStatus {
+	case state.RunCompleted:
+		fmt.Fprintf(stdout, "run_id: %s\n", out.RunID)
+		fmt.Fprintf(stdout, "disposition: completed\n")
+		if out.ApprovedTip != "" {
+			fmt.Fprintf(stdout, "approved_tip: %s\n", out.ApprovedTip)
+		}
+		return 0
+	case state.RunCompletedWithBlocked:
+		fmt.Fprintf(stdout, "run_id: %s\n", out.RunID)
+		fmt.Fprintf(stdout, "disposition: completed_with_blocked_tasks\n")
+		if out.ApprovedTip != "" {
+			fmt.Fprintf(stdout, "approved_tip: %s\n", out.ApprovedTip)
+		}
+		fmt.Fprintf(stdout, "next_action: inspect blocked tasks\n")
+		return 3
+	case state.RunStopped:
+		fmt.Fprintf(stdout, "run_id: %s\n", out.RunID)
+		fmt.Fprintf(stdout, "disposition: stopped\n")
+		if out.ApprovedTip != "" {
+			fmt.Fprintf(stdout, "approved_tip: %s\n", out.ApprovedTip)
+		}
+		return 5
+	default:
+		// Paused or interrupted: print the run ID, disposition, verified
+		// tip where available, and the safe next action. Keep raw
+		// prompts, native session IDs and profile data out of output.
+		fmt.Fprintf(stdout, "run_id: %s\n", out.RunID)
+		fmt.Fprintf(stdout, "disposition: paused\n")
+		if out.ApprovedTip != "" {
+			fmt.Fprintf(stdout, "approved_tip: %s\n", out.ApprovedTip)
+		}
+		if reason := safeResumeReason(out.StopReason); reason != "" {
+			fmt.Fprintf(stdout, "reason: %s\n", reason)
+		}
+		if out.BackendUnavailable != "" {
+			fmt.Fprintf(stdout, "next_action: provide an execution backend or inspect the paused run\n")
+		} else if out.IntegrityHold {
+			fmt.Fprintln(stdout, "next_action: inspect and repair local Git or workspace evidence before resuming")
+		} else if recoverFlag == "" {
+			fmt.Fprintf(stdout, "next_action: rerun with --recover retry|block after resolving child processes\n")
+		} else {
+			fmt.Fprintf(stdout, "next_action: inspect the paused run\n")
+		}
+		if integrityFailure {
+			fmt.Fprintln(stderr, "resume: recovery integrity failure")
+			return 1
+		}
+		return 4
+	}
+}
+
+func safeResumeReason(reason string) string {
+	for _, code := range []string{
+		"approval_mismatch", "workspace_drift", "verification_failed", "invalid_verdict",
+		"session_unverified", "native_incompatible", "process_uncertain", "quota_limited",
+		"usage_incomplete", "limit_reached", "reconciliation_required",
+	} {
+		if strings.HasPrefix(reason, code) {
+			return code
+		}
+	}
+	return ""
+}
+
+func resolveResumeStateRoot(stateDir string) (string, error) {
+	raw := stateDir
+	if raw == "" {
+		cfgDir, err := os.UserConfigDir()
+		if err != nil || cfgDir == "" {
+			return "", fmt.Errorf("cannot determine default state directory")
+		}
+		raw = filepath.Join(cfgDir, "doit")
+	}
+	if !filepath.IsAbs(raw) {
+		return "", fmt.Errorf("state-dir must be an absolute path")
+	}
+	canon, err := state.CanonicalRoot(raw)
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve state root: %v", err)
+	}
+	return canon, nil
 }
 
 func main() {

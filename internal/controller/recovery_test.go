@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -204,15 +205,22 @@ func TestReconcilePlanCandidateBoundaries(t *testing.T) {
 }
 
 func TestReconcilePlanPublication(t *testing.T) {
+	testReconcilePlanPublication(t, false)
+}
+
+func testReconcilePlanPublication(t *testing.T, crash bool) {
+	t.Helper()
 	for _, step := range []struct {
-		name, tip, damage                         string
-		result, child, noChange, packed, approved bool
+		name, tip, damage                                     string
+		result, child, noChange, packed, approved, rolledBack bool
 	}{
 		{name: "old ref without receipt", tip: "old"},
+		{name: "no change without receipt", tip: "old", noChange: true},
 		{name: "new ref without receipt", tip: "new"},
 		{name: "new ref with receipt", tip: "new", result: true, approved: true},
 		{name: "foreign ref with receipt", tip: "foreign", result: true},
 		{name: "committed child before publish result", tip: "new", child: true, approved: true},
+		{name: "committed child with ref rolled back", tip: "new", child: true, rolledBack: true},
 		{name: "settled no-change transaction", tip: "new", child: true, noChange: true, packed: true, approved: true},
 		{name: "committed child with valid packed candidate", tip: "new", child: true, packed: true, approved: true},
 		{name: "committed child with corrupted packed candidate", tip: "new", child: true, packed: true, damage: "packed"},
@@ -220,6 +228,9 @@ func TestReconcilePlanPublication(t *testing.T) {
 		{name: "committed child with absent anchor", tip: "new", child: true, damage: "anchor"},
 		{name: "committed child with absent commit object", tip: "new", child: true, damage: "commit"},
 	} {
+		if crash && (step.damage != "" || step.tip == "foreign" || step.packed) {
+			continue
+		}
 		t.Run(step.name, func(t *testing.T) {
 			f, res, _, _ := planFixture(t, []planTestTask{{id: "alpha"}}, 1, nil)
 			w, err := state.CreateRunFromValidation(f.stateDir, res)
@@ -292,6 +303,127 @@ func TestReconcilePlanPublication(t *testing.T) {
 				GateOpSeqs: []uint64{1}, Attempt: "a1", InFlightAllowanceMs: 1000,
 			}
 			saveRecoveryFixture(t, w, snap)
+			if crash {
+				if _, err := store.EnsureVerify(t.Context(), "alpha", candidate, "a1", f.parentEnv); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := store.EnsureReview(t.Context(), "alpha", "", candidate, f.parentEnv); err != nil {
+					t.Fatal(err)
+				}
+				runID := w.RunID()
+				if err := w.Close(); err != nil {
+					t.Fatal(err)
+				}
+				mode := "publish before CAS"
+				switch {
+				case step.child:
+					mode = "publish after acknowledgement"
+				case step.result:
+					mode = "publish after result"
+				case step.tip == "new":
+					mode = "publish after CAS"
+				}
+				crashResumeWriter(t, res.StateRoot, runID, mode, 4)
+				interrupted := mustLoadSnapshot(t, res.StateRoot, runID)
+				children := interrupted.CurrentOperation.GitProcesses
+				if len(children) == 0 {
+					t.Fatal("crash fixture lost managed Git child evidence")
+				}
+				last := children[len(children)-1]
+				if step.rolledBack {
+					if !last.RefTransactionCommitted || workspace.CheckRecoveredApprovedTip(runDir, res.RepoRoot, candidate) != nil {
+						t.Fatalf("expected the committed transaction before restoring the old ref: %+v", last)
+					}
+					testGit(t, path, "update-ref", workspace.ApprovedRef, f.head, candidate)
+					for _, action := range []RecoverMode{RecoverNone, RecoverRetry, RecoverBlock} {
+						opts := ResumeOptions{StateRoot: res.StateRoot, RunID: runID, ParentEnv: f.parentEnv, Recover: action}
+						out, err := ResumePlan(t.Context(), opts)
+						got := mustLoadSnapshot(t, res.StateRoot, runID)
+						if !errors.Is(err, ErrResumeIntegrity) || out == nil || !out.IntegrityHold ||
+							got.OpSeqHighWater != 4 || got.PendingPublication != nil || got.CurrentOperation == nil ||
+							got.CurrentOperation.AttestedAction != "" || !slices.Equal(got.CurrentOperation.GitProcesses, children) ||
+							!errors.Is(state.CheckLaunchAllowed(res.StateRoot), state.ErrFenced) ||
+							workspace.CheckRecoveredApprovedTip(runDir, res.RepoRoot, f.head) != nil {
+							t.Fatalf("%q released the contradiction or replayed CAS: %+v %v", action, out, err)
+						}
+						if _, err := state.LoadResult(res.StateRoot, runID, 4); !errors.Is(err, os.ErrNotExist) {
+							t.Fatalf("%q wrote a result over contradictory evidence: %v", action, err)
+						}
+					}
+					testGit(t, path, "update-ref", workspace.ApprovedRef, candidate, f.head)
+					out, err := ResumePlan(t.Context(), ResumeOptions{StateRoot: res.StateRoot, RunID: runID, ParentEnv: f.parentEnv})
+					got := mustLoadSnapshot(t, res.StateRoot, runID)
+					if err != nil || out.RunStatus != state.RunCompleted || got.OpSeqHighWater != 4 || !got.ReferencesResult(4) {
+						t.Fatalf("repair did not finalize the original transaction: %+v %v", out, err)
+					}
+					return
+				}
+				if mode == "publish before CAS" || mode == "publish after CAS" {
+					expected := f.head
+					if mode == "publish after CAS" {
+						expected = candidate
+					}
+					if last.Cleanup != "" || last.RefTransactionCommitted ||
+						(mode == "publish after CAS" && last.Command != "git update-ref") ||
+						workspace.CheckRecoveredApprovedTip(runDir, res.RepoRoot, expected) != nil {
+						t.Fatalf("wrong publication crash boundary: %+v", last)
+					}
+				}
+				opts := ResumeOptions{StateRoot: res.StateRoot, RunID: runID, ParentEnv: f.parentEnv}
+				out, err := ResumePlan(t.Context(), opts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := mustLoadSnapshot(t, res.StateRoot, runID)
+				if step.approved {
+					if out.RunStatus != state.RunCompleted || got.ApprovedTip != candidate || !got.ReferencesResult(4) ||
+						got.HasUnresolvedExecution() || got.OpSeqHighWater != 4 {
+						t.Fatalf("publication not finalized exactly once: status=%q tip=%q seq=%d", out.RunStatus, got.ApprovedTip, got.OpSeqHighWater)
+					}
+					if _, err := ResumePlan(t.Context(), opts); !errors.Is(err, ErrResumeInapplicable) {
+						t.Fatalf("proved publication replayed: %v", err)
+					}
+				} else if out.RunStatus != state.RunPaused || got.ApprovedTip != f.head || !got.HasUnresolvedExecution() ||
+					(step.tip == "new" && got.ReferencesResult(4)) {
+					t.Fatalf("unproved publication escaped its fence: status=%q tip=%q", out.RunStatus, got.ApprovedTip)
+				}
+				if mode == "publish before CAS" && !step.noChange {
+					crashResumeWriter(t, res.StateRoot, runID, "pending publication", 4)
+					settled := mustLoadSnapshot(t, res.StateRoot, runID)
+					attestation, err := state.LoadResult(res.StateRoot, runID, 4)
+					if err != nil || attestation.Passed || attestation.Cleanup != state.CleanupConfirmed ||
+						!slices.Equal(attestation.GitProcesses, children) ||
+						settled.PendingPublication == nil || !settled.HasUnresolvedExecution() {
+						t.Fatalf("lost interruption evidence or fence: %+v %v", attestation, err)
+					}
+					out, err = ResumePlan(t.Context(), opts)
+					got = mustLoadSnapshot(t, res.StateRoot, runID)
+					if err != nil || out.RunStatus != state.RunCompleted || got.ApprovedTip != candidate ||
+						got.OpSeqHighWater != 5 || got.Reservations.ReviewerInvocations != 1 || got.HasUnresolvedExecution() {
+						t.Fatalf("old-tip transaction was not recovered exactly once: %+v %v", out, err)
+					}
+				} else if mode == "publish before CAS" {
+					opts.Recover = RecoverBlock
+					out, err = ResumePlan(t.Context(), opts)
+					got = mustLoadSnapshot(t, res.StateRoot, runID)
+					result, resultErr := state.LoadResult(res.StateRoot, runID, 4)
+					if err != nil || out.RunStatus != state.RunCompletedWithBlocked || got.ApprovedTip != f.head ||
+						got.OpSeqHighWater != 4 || got.HasUnresolvedExecution() || resultErr != nil ||
+						result.Passed || !slices.Equal(result.GitProcesses, children) {
+						t.Fatalf("no-change publication was not safely blocked: %+v %v, result=%+v %v", out, err, result, resultErr)
+					}
+				} else if mode == "publish after CAS" {
+					opts.Recover = RecoverRetry
+					out, err = ResumePlan(t.Context(), opts)
+					got = mustLoadSnapshot(t, res.StateRoot, runID)
+					if err != nil || out.RunStatus != state.RunPaused || got.ApprovedTip != f.head ||
+						got.OpSeqHighWater != 4 || got.ReferencesResult(4) || !got.HasUnresolvedExecution() ||
+						got.PendingPublication != nil || !slices.Equal(got.CurrentOperation.GitProcesses, children) {
+						t.Fatalf("attestation accepted the new tip without a durable acknowledgement: %+v %v", out, err)
+					}
+				}
+				return
+			}
 			if step.child {
 				clock := newActiveClocks(0, 0)
 				ctx, cancel, git := clock.gitContext(t.Context(), w, approvalLimits(snap))
@@ -321,6 +453,9 @@ func TestReconcilePlanPublication(t *testing.T) {
 				foreign := strings.TrimSpace(testGit(t, path, "-c", "user.name=Test", "-c", "user.email=t@t.t",
 					"commit-tree", "HEAD^{tree}", "-p", f.head, "-m", "foreign"))
 				testGit(t, path, "update-ref", workspace.ApprovedRef, foreign)
+			}
+			if step.rolledBack {
+				testGit(t, path, "update-ref", workspace.ApprovedRef, f.head, candidate)
 			}
 			if step.packed {
 				testGit(t, path, "repack", "-ad")

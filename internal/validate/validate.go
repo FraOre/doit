@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 )
 
 // Options selects validation inputs. Paths in PlanFile, RepoDir, ConfigFile
@@ -42,6 +43,37 @@ type Result struct {
 	GateSHA256     []string
 	ApprovalDigest string
 	TaskOrder      []string
+}
+
+// CheckStoredApproval verifies the immutable validation inputs without
+// resolving PATH, consulting source HEAD, or starting Git.
+func CheckStoredApproval(res *Result) error {
+	plan, _, err := parsePlan(res.PlanBytes)
+	if err != nil || !reflect.DeepEqual(plan, res.Plan) || !reflect.DeepEqual(plan.TaskOrder, res.TaskOrder) {
+		return fmt.Errorf("approved plan differs from its stored bytes")
+	}
+	cfg, err := parseConfig(res.ConfigBytes)
+	if err != nil || !reflect.DeepEqual(cfg, res.Config) {
+		return fmt.Errorf("approved config differs from its stored bytes")
+	}
+	var gates int
+	for _, task := range plan.Tasks {
+		gates += len(task.Verification)
+	}
+	if len(res.GatePaths) != gates || len(res.GateSHA256) != gates {
+		return fmt.Errorf("ordered approval gate fingerprints do not match the plan")
+	}
+	fp := fingerprints{
+		gitPath: res.GitPath, gitHash: res.GitSHA256,
+		devPath: res.DevPath, devHash: res.DevSHA256,
+		revPath: res.RevPath, revHash: res.RevSHA256,
+		gatePath: res.GatePaths, gateHash: res.GateSHA256,
+	}
+	digest := approvalDigest(res.RepoRoot, res.BaseCommit, res.PlanSHA256, res.ConfigPath, res.ConfigSHA256, res.StateRoot, fp)
+	if digest != res.ApprovalDigest {
+		return fmt.Errorf("stored approval digest differs from its pinned identities")
+	}
+	return nil
 }
 
 // Validate implements the full MVP-02 validation contract without executing

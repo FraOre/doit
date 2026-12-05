@@ -27,6 +27,8 @@ import (
 type activeClocks struct {
 	runBaseMs   int64
 	taskBaseMs  int64
+	runDebitMs  int64
+	taskDebitMs int64
 	runStart    time.Time
 	taskStart   time.Time
 	now         func() time.Time
@@ -123,11 +125,11 @@ func (c *activeClocks) liveTaskMs() int64 {
 }
 
 func (c *activeClocks) remainingRun(lim validate.Limits) time.Duration {
-	return lim.RunTimeout - c.liveRun()
+	return lim.RunTimeout - c.liveRun() - time.Duration(max(0, c.runDebitMs))*time.Millisecond
 }
 
 func (c *activeClocks) remainingTask(lim validate.Limits) time.Duration {
-	return lim.TaskTimeout - c.liveTask()
+	return lim.TaskTimeout - c.liveTask() - time.Duration(max(0, c.taskDebitMs))*time.Millisecond
 }
 
 func (c *activeClocks) budgetContext(ctx context.Context, lim validate.Limits) (context.Context, context.CancelFunc) {
@@ -246,20 +248,21 @@ func collectReviewSessions(sessions map[string]string) map[string]bool {
 // for recovery. It returns the operation sequence to be completed after the
 // Git work.
 func runGitIntent(w *state.Writer, taskID, taskParent, candidate, attempt string, clocks *activeClocks) (uint64, error) {
+	return runBoundGitIntent(w, &state.Operation{TaskID: taskID, TaskParent: taskParent, Candidate: candidate, Attempt: attempt}, clocks)
+}
+
+func runBoundGitIntent(w *state.Writer, op *state.Operation, clocks *activeClocks) (uint64, error) {
 	snap := w.Snapshot()
 	if err := verifyExeIdentity(snap.Approval.GitPath, snap.Approval.GitSHA256); err != nil {
 		return 0, err
 	}
-	return saveGitIntent(w, taskID, taskParent, candidate, attempt, clocks)
+	return saveGitIntent(w, op, clocks)
 }
 
-func saveGitIntent(w *state.Writer, taskID, taskParent, candidate, attempt string, clocks *activeClocks) (uint64, error) {
+func saveGitIntent(w *state.Writer, op *state.Operation, clocks *activeClocks) (uint64, error) {
 	snap := w.Snapshot()
 	seq := snap.OpSeqHighWater + 1
-	op := &state.Operation{
-		Seq: seq, Kind: state.OpGit, TaskID: taskID, State: state.OpIntended,
-		TaskParent: taskParent, Candidate: candidate, Attempt: attempt,
-	}
+	op.Seq, op.Kind, op.State = seq, state.OpGit, state.OpIntended
 	if clocks != nil {
 		lim := approvalLimits(snap)
 		op.InFlightAllowanceMs = allowanceMs(clocks.remaining(lim))
@@ -271,13 +274,13 @@ func saveGitIntent(w *state.Writer, taskID, taskParent, candidate, attempt strin
 	nxt := w.Snapshot()
 	nxt.Revision++
 	nxt.CurrentOperation = op
-	if clocks != nil && clocks.plan != nil && attempt != "" && candidate == "" {
-		if task := taskSnapshot(&nxt, taskID); task != nil && task.WaitReason == "integration_lane" {
+	if clocks != nil && clocks.plan != nil && op.Attempt != "" && op.Candidate == "" {
+		if task := taskSnapshot(&nxt, op.TaskID); task != nil && task.WaitReason == "integration_lane" {
 			task.WaitReason = ""
 		}
 	}
 	if clocks != nil {
-		clocks.applyActive(&nxt, taskID)
+		clocks.applyActive(&nxt, op.TaskID)
 	}
 	if err := w.Save(nxt); err != nil {
 		return 0, err
@@ -307,6 +310,9 @@ func completeGitIntent(w *state.Writer, seq uint64, taskID, taskParent, candidat
 		}
 		res.Attempt = snap.CurrentOperation.Attempt
 		applyCandidateResult(&snap, res)
+		if reviewCheckoutPrepared(res) {
+			taskSnapshot(&snap, taskID).ReviewHead = candidate
+		}
 	}
 	return finishProcess(w, snap, res, clocks)
 }
@@ -324,6 +330,7 @@ func applyCandidateResult(snap *state.Snapshot, result state.Result) {
 	}
 	if transition == "git:seal" {
 		task.GateOpSeqs, task.ReviewOpSeq, task.HandoffResultSeq, task.GateFailure = nil, 0, 0, ""
+		task.VerificationCheckout = ""
 	}
 	task.TaskParent, task.Candidate, task.Attempt = result.TaskParent, result.Candidate, result.Attempt
 	task.IntegratedCheckpoint = ""
@@ -428,7 +435,7 @@ func markUncertain(snap *state.Snapshot, op *state.Operation, durationMs int64, 
 	snap.RunActiveIncomplete = true
 	debit := max(0, op.InFlightAllowanceMs-durationMs)
 	if concurrent {
-		snap.UncertainBudgetMs = max(snap.UncertainBudgetMs, debit)
+		snap.UncertainBudgetMs = max(snap.UncertainBudgetMs, snap.RunDebitAtStartMs+debit)
 	} else {
 		snap.UncertainBudgetMs += debit
 	}
@@ -552,7 +559,11 @@ func finishProcess(w *state.Writer, snap state.Snapshot, result state.Result, cl
 		}
 	}
 	result.Attempt = op.Attempt
+	result.VerificationCheckout = op.VerificationCheckout
 	result.GitProcesses = op.GitProcesses
+	if result.VerificationCheckout != "" && result.Passed && result.Cleanup == state.CleanupConfirmed {
+		taskSnapshot(&snap, result.TaskID).VerificationCheckout = result.VerificationCheckout
+	}
 	if err := w.StoreResult(result); err != nil {
 		return err
 	}

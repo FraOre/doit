@@ -69,11 +69,42 @@ direct integration with AI provider APIs.
 
 ## Available CLI
 
-The CLI is implemented with stable help, version and validate output:
+The CLI is implemented with stable help, version, validate and resume output:
 
     doit help
     doit version
     doit [--state-dir DIR] validate --plan FILE [--repo DIR] [--config FILE] [--base REV] [--json]
+    doit [--state-dir DIR] resume RUN_ID [--recover retry|block]
+
+Resume reloads the approved plan, config and executable identities from the
+checkpoint. A hold fences subprocess launches across the state root.
+`--recover retry` and `--recover block` attest that the operator has resolved
+child processes and external effects. Recovery keeps the fence through
+intermediate writes and applies the recorded action. Git and workspace
+integrity faults require repair before work can continue. This includes a
+committed publication whose acknowledgement disagrees with the approved ref,
+and an interrupted verification checkout with a dangling Git registration.
+
+Implementation retry rechecks the preserved checkout and spends a new attempt
+within the remaining limits. Verification and review retry run the ordered
+gate suite on a fresh checkout of the exact anchored candidate. Block
+preserves the affected task's work and lets independent tasks proceed from
+the approved tip. A queued stop wins once recovery can settle it safely.
+A durably accepted approval can proceed directly to guarded publication
+using its anchored candidate and existing gate and review evidence.
+
+MVP-08 can settle local recovery state and proved Git publication from the
+installed command. When continuation requires an unavailable execution
+backend, the command saves a paused run and reports the hold. Native-backed
+public execution is planned for MVP-09.
+
+Exit codes are 0 for completion, 3 for completion with blocked tasks, 4 for
+a recovery or pause hold, 5 for stopped, 6 for a live writer or inapplicable
+resume, 2 for invalid arguments or approval drift, and 1 for storage,
+integrity or internal failures. A detected Git or workspace integrity failure
+returns 1 with the durable paused disposition and repair guidance. Recovery
+tracks measured active time and conservative uncertainty debits separately
+and enforces both.
 
 Credential-free CI runs formatting, vet, tests and build on Linux and
 macOS.
@@ -81,14 +112,14 @@ macOS.
 ## Planned CLI
 
 The following commands describe the intended user interface.
-They are not implemented yet (except `help`, `version` and `validate` above).
+They are not implemented yet (except `help`, `version`, `validate` and
+`resume` above).
 
     doit init
     doit start
     doit status
     doit logs
     doit pause
-    doit resume
     doit stop
     doit report
 

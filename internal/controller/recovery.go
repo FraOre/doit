@@ -20,13 +20,23 @@ func ReconcilePlan(root, runID string) (state.Snapshot, error) {
 		return state.Snapshot{}, err
 	}
 	defer w.Close()
+	return reconcileHeld(w)
+}
+
+// reconcileHeld performs the writer-held portion of ReconcilePlan. The
+// caller must already hold the state-root writer through reconciliation.
+// It preserves transaction-first ref resolution and reconciles
+// sequence-addressed operations deterministically across both
+// CurrentOperation and Operations.
+func reconcileHeld(w *state.Writer) (state.Snapshot, error) {
 	initial := w.Snapshot()
 	switch initial.RunStatus {
 	case state.RunRunning, state.RunPaused:
 	default:
 		return initial, nil
 	}
-	root = initial.Approval.StateRoot
+	root := initial.Approval.StateRoot
+	runID := initial.RunID
 	runDir := state.RunDir(root, runID)
 	ops := append([]*state.Operation{}, initial.Operations...)
 	if initial.CurrentOperation != nil {
@@ -34,7 +44,37 @@ func ReconcilePlan(root, runID string) (state.Snapshot, error) {
 		// transition before using the ref to corroborate other results.
 		ops = append([]*state.Operation{initial.CurrentOperation}, ops...)
 	}
+	// Resolve publication transactions before other results whose evidence
+	// depends on the approved ref; otherwise preserve operation sequence order.
+	changesRef := func(op *state.Operation) bool {
+		return op.Kind == state.OpPublish && op.ExpectedNew != "" && op.ExpectedNew != op.ExpectedOld &&
+			workspace.CheckRecoveredApprovedTip(runDir, initial.Approval.RepoRoot, op.ExpectedNew) == nil
+	}
+	slices.SortFunc(ops, func(a, b *state.Operation) int {
+		if changesRef(a) != changesRef(b) {
+			if changesRef(a) {
+				return -1
+			}
+			return 1
+		}
+		if a.Seq < b.Seq {
+			return -1
+		}
+		if a.Seq > b.Seq {
+			return 1
+		}
+		return 0
+	})
 	var unresolved []*state.Operation
+	sharedFault := false
+	// v1 single-task snapshots may omit the top-level approved tip and the
+	// task attempt. Corroborate the base with the pinned approval and the
+	// private ref evidence, and recover the attempt from the matching
+	// referenced, cleanup-confirmed seal result and its exact anchor
+	// binding before reconciling operations.
+	if err := backfillMissingTipAndAttempt(w, root, runID, runDir); err != nil {
+		return w.Snapshot(), err
+	}
 	for _, op := range ops {
 		snap := w.Snapshot()
 		result, err := state.LoadResult(root, runID, op.Seq)
@@ -49,12 +89,41 @@ func ReconcilePlan(root, runID string) (state.Snapshot, error) {
 				result, err = receipt, nil
 			}
 		}
-		switch {
-		case errors.Is(err, os.ErrNotExist), err == nil && result.Cleanup != state.CleanupConfirmed:
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return w.Snapshot(), err
+		}
+		if publicationAcknowledged(op) && (workspace.CheckRecoveredApprovedTip(runDir, snap.Approval.RepoRoot, op.ExpectedNew) != nil ||
+			(err == nil && !result.Passed)) {
+			sharedFault = true
 			unresolved = append(unresolved, op)
 			continue
-		case err != nil:
-			return w.Snapshot(), err
+		}
+		if err == nil && (op.AttestedAction != "" || result.Phase == "attested-interruption") {
+			sharedFault = sharedFault || checkSharedEvidence(w, runDir, op, true) != nil
+			unresolved = append(unresolved, op)
+			continue
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			if checkSharedEvidence(w, runDir, op, true) != nil {
+				sharedFault = true
+			}
+			unresolved = append(unresolved, op)
+			continue
+		}
+		if task := taskSnapshot(&snap, op.TaskID); task != nil && task.State == state.TaskApproved {
+			sharedFault = true
+			unresolved = append(unresolved, op)
+			continue
+		}
+		if result.Cleanup == state.CleanupUncertain {
+			sharedFault = sharedFault || checkSharedEvidence(w, runDir, op, true) != nil
+			if !snap.ReferencesResult(op.Seq) {
+				if err := recoverUncertainResult(w, snap, op, result); err != nil {
+					return w.Snapshot(), err
+				}
+			}
+			unresolved = append(unresolved, w.Snapshot().FindOperation(op.Seq))
+			continue
 		}
 		expected := snap.ApprovedTip
 		if op.Kind == state.OpPublish && result.Passed {
@@ -63,33 +132,100 @@ func ReconcilePlan(root, runID string) (state.Snapshot, error) {
 		if expected == "" && op.Kind == state.OpGit && op.TaskID == "" && result.Phase == "git:init" && result.Passed {
 			expected = snap.Approval.BaseCommit
 		}
-		if expected == "" || workspace.CheckRecoveredApprovedTip(runDir, snap.Approval.RepoRoot, expected) != nil {
+		// v1 snapshots without a top-level approved tip fall back to the
+		// pinned base for the first corroboration. The private ref must
+		// still match the expected tip.
+		if expected == "" {
+			expected = snap.Approval.BaseCommit
+		}
+		if expected == "" || workspace.CheckRecoveredApprovedTip(runDir, snap.Approval.RepoRoot, expected) != nil ||
+			workspace.CheckRecoveredBase(runDir, snap.Approval.RepoRoot, snap.Approval.BaseCommit) != nil {
+			sharedFault = true
 			unresolved = append(unresolved, op)
 			continue
 		}
 		if (op.Kind == state.OpPublish && result.Passed) || candidateTransition(result) != "" {
-			if err := workspace.CheckRecoveredCandidate(runDir, snap.Approval.RepoRoot, op.TaskID, op.Attempt, result.Candidate); err != nil {
+			if err := workspace.CheckRecoveredCandidate(runDir, snap.Approval.RepoRoot, op.TaskID, result.Attempt, result.Candidate); err != nil {
+				sharedFault = true
 				unresolved = append(unresolved, op)
 				continue
 			}
+		}
+		if err := checkRecoveryVerificationSetup(snap, runDir, op, result.Passed); err != nil {
+			sharedFault = true
+			unresolved = append(unresolved, op)
+			continue
+		}
+		if result.Passed && result.Detail == "prepare developer checkout" {
+			task := taskSnapshot(&snap, op.TaskID)
+			if task == nil {
+				return w.Snapshot(), fmt.Errorf("controller: workspace result has no task binding")
+			}
+			if generation, ok := interruptedDeveloperCreation(task, op); ok {
+				if _, exists, err := workspace.RecoverDeveloperCreation(runDir, snap.Approval.RepoRoot, task.ID, generation, op.TaskParent); err != nil || !exists {
+					sharedFault = true
+					unresolved = append(unresolved, op)
+					continue
+				}
+			}
+		}
+		if reviewCheckoutPrepared(result) {
+			task := taskSnapshot(&snap, op.TaskID)
+			if task == nil || task.State != state.TaskReviewing || !reviewCheckoutMatches(result, *task) ||
+				workspace.VerifyRecoveredReview(runDir, snap.Approval.RepoRoot, result.TaskID, result.Candidate) != nil {
+				sharedFault = true
+				unresolved = append(unresolved, op)
+				continue
+			}
+		}
+		if op.Kind == state.OpPublish && result.Passed && validateRecoveredPublication(snap, op) != nil {
+			sharedFault = true
+			unresolved = append(unresolved, op)
+			continue
 		}
 		if err := recoverResult(w, snap, op, result, expected); err != nil {
 			return w.Snapshot(), err
 		}
 	}
 	snap := w.Snapshot()
+	if pending := snap.PendingPublication; pending != nil {
+		sharedFault = sharedFault || checkSharedEvidence(w, runDir, pending, false) != nil
+	}
 	if snap.ApprovedTip != "" && len(unresolved) == 0 {
-		if err := workspace.CheckRecoveredApprovedTip(runDir, snap.Approval.RepoRoot, snap.ApprovedTip); err != nil {
-			// A ref-only hold is durable even if every child settled.
-			nextSeq := snap.OpSeqHighWater + 1
-			snap.CurrentOperation = &state.Operation{
-				Seq: nextSeq, Kind: state.OpGit, TaskParent: snap.ApprovedTip, State: state.OpIntended,
+		sharedFault = sharedFault || workspace.CheckRecoveredApprovedTip(runDir, snap.Approval.RepoRoot, snap.ApprovedTip) != nil ||
+			workspace.CheckRecoveredBase(runDir, snap.Approval.RepoRoot, snap.Approval.BaseCommit) != nil
+	}
+	if !sharedFault && len(unresolved) == 0 {
+		for i := range snap.Tasks {
+			task := &snap.Tasks[i]
+			if task.State == state.TaskApproved || task.State == state.TaskBlocked {
+				continue
 			}
-			snap.StopReason = "approved tip integrity: " + shortMsg(err)
+			if task.WorkspacePath != "" && workspace.VerifyRecoveredWorkspace(runDir, snap.Approval.RepoRoot, task.ID,
+				task.WorktreeGeneration, task.WorkspacePath) != nil {
+				sharedFault = true
+				break
+			}
+			if (task.State == state.TaskVerifying || task.State == state.TaskReviewing) &&
+				(snap.PendingPublication == nil || snap.PendingPublication.TaskID != task.ID) {
+				if err := proveRecoveredCandidate(snap, *task, runDir); err != nil {
+					sharedFault = true
+					break
+				}
+			}
+			if task.State == state.TaskReviewing {
+				if err := restoreReviewCheckout(snap, task, runDir); err != nil {
+					sharedFault = true
+					break
+				}
+			}
 		}
 	}
+	snap.RecoveryIntegrityHold = sharedFault
 	if len(unresolved) != 0 {
 		recordRecoveryDebit(&snap, unresolved)
+	}
+	if !isPendingStop(snap) && (len(unresolved) != 0 || sharedFault) {
 		snap.StopReason = "reconciliation_required: operation cleanup or Git effects remain unresolved"
 	}
 	if snap.StopReason == "" {
@@ -101,6 +237,28 @@ func ReconcilePlan(root, runID string) (state.Snapshot, error) {
 		return w.Snapshot(), err
 	}
 	return w.Snapshot(), nil
+}
+
+// Keep an orphan uncertain result immutable and fenced while installing
+// its observation and cleanup state exactly once.
+func recoverUncertainResult(w *state.Writer, snap state.Snapshot, op *state.Operation, result state.Result) error {
+	if op.PID > 0 && (op.PID != result.PID || op.PGID != result.PGID) {
+		return fmt.Errorf("controller: recovered process identity differs for operation %d", op.Seq)
+	}
+	if err := w.ReconcileResult(op.Seq); err != nil {
+		return err
+	}
+	target := snap.FindOperation(op.Seq)
+	target.State, target.Cleanup, target.CleanupDetail = state.OpCompleted, result.Cleanup, result.CleanupDetail
+	target.SessionID = result.SessionID
+	snap.ResultRefs = append(snap.ResultRefs, op.Seq)
+	recordRecoveredObservation(&snap, op, result)
+	if task := taskSnapshot(&snap, op.TaskID); task != nil {
+		task.LastOperationSeq = max(task.LastOperationSeq, op.Seq)
+	}
+	markUncertain(&snap, op, result.DurationMs, true)
+	snap.Revision++
+	return w.Save(snap)
 }
 
 func recoverResult(w *state.Writer, snap state.Snapshot, op *state.Operation, result state.Result, expected string) error {
@@ -124,6 +282,17 @@ func recoverResult(w *state.Writer, snap state.Snapshot, op *state.Operation, re
 	}
 	applyCandidateResult(&snap, result)
 	if task := taskSnapshot(&snap, op.TaskID); task != nil {
+		if op.VerificationCheckout != "" && result.Passed {
+			task.VerificationCheckout = op.VerificationCheckout
+		}
+		if reviewCheckoutPrepared(result) {
+			task.ReviewHead = result.Candidate
+		}
+		if result.Passed && result.Detail == "prepare developer checkout" {
+			if err := adoptDeveloperCreation(&snap, task, op); err != nil {
+				return err
+			}
+		}
 		task.LastOperationSeq = max(task.LastOperationSeq, op.Seq)
 	}
 	if snap.CurrentOperation != nil && snap.CurrentOperation.Seq == op.Seq {
@@ -133,8 +302,39 @@ func recoverResult(w *state.Writer, snap state.Snapshot, op *state.Operation, re
 			return active.Seq == op.Seq
 		})
 	}
+	// Clearing the final operation must not expose a launchable snapshot
+	// before reconciliation checks the other recorded workspaces.
+	snap.RecoveryIntegrityHold = true
 	snap.Revision++
 	return w.Save(snap)
+}
+
+func reviewCheckoutPrepared(result state.Result) bool {
+	return result.Kind == state.OpGit && result.Phase == "git" && result.Detail == "review checkout ready" &&
+		result.Passed && result.Cleanup == state.CleanupConfirmed && result.Candidate != "" && result.Attempt != ""
+}
+
+func reviewCheckoutMatches(result state.Result, task state.TaskState) bool {
+	return result.TaskID == task.ID && result.Attempt == task.Attempt &&
+		result.TaskParent == task.TaskParent && result.Candidate == task.Candidate
+}
+
+func restoreReviewCheckout(snap state.Snapshot, task *state.TaskState, runDir string) error {
+	for i := len(snap.ResultRefs) - 1; i >= 0; i-- {
+		result, err := state.LoadResult(snap.Approval.StateRoot, snap.RunID, snap.ResultRefs[i])
+		if err != nil {
+			return err
+		}
+		if !reviewCheckoutPrepared(result) || !reviewCheckoutMatches(result, *task) {
+			continue
+		}
+		if err := workspace.VerifyRecoveredReview(runDir, snap.Approval.RepoRoot, task.ID, result.Candidate); err != nil {
+			return err
+		}
+		task.ReviewHead = result.Candidate
+		break
+	}
+	return nil
 }
 
 func recoverPublication(snap *state.Snapshot, op *state.Operation, result state.Result) error {
@@ -150,7 +350,8 @@ func recoverPublication(snap *state.Snapshot, op *state.Operation, result state.
 
 func validateRecoveredPublication(snap state.Snapshot, op *state.Operation) error {
 	cur := taskSnapshot(&snap, op.TaskID)
-	if cur == nil || op.ReviewOpSeq == nil || snap.ApprovedTip != op.ExpectedOld ||
+	if cur == nil || cur.State != state.TaskReviewing || op.ReviewOpSeq == nil || snap.ApprovedTip != op.ExpectedOld ||
+		!slices.Equal(cur.GateOpSeqs, op.GateOpSeqs) || cur.ReviewOpSeq != *op.ReviewOpSeq ||
 		op.TaskParent != op.ExpectedOld || op.Candidate != op.ExpectedNew || cur.Attempt != op.Attempt ||
 		cur.Candidate != op.Candidate || cur.TaskParent != op.TaskParent {
 		return fmt.Errorf("controller: publication %d is missing the exact task and candidate binding", op.Seq)
@@ -165,7 +366,7 @@ func validateRecoveredPublication(snap state.Snapshot, op *state.Operation) erro
 
 func publicationReceipt(snap state.Snapshot, runDir string, op *state.Operation) (state.Result, bool) {
 	children := op.GitProcesses
-	if op.State != state.OpStarted || len(children) == 0 || !children[len(children)-1].RefTransactionCommitted {
+	if op.State != state.OpStarted || !publicationAcknowledged(op) {
 		return state.Result{}, false
 	}
 	if validateRecoveredPublication(snap, op) != nil ||
@@ -186,6 +387,11 @@ func publicationReceipt(snap state.Snapshot, runDir string, op *state.Operation)
 	}, true
 }
 
+func publicationAcknowledged(op *state.Operation) bool {
+	children := op.GitProcesses
+	return op.Kind == state.OpPublish && len(children) != 0 && children[len(children)-1].RefTransactionCommitted
+}
+
 func recordRecoveredObservation(snap *state.Snapshot, op *state.Operation, result state.Result) {
 	task := taskSnapshot(snap, op.TaskID)
 	if op.Paid && result.PID > 0 {
@@ -198,7 +404,7 @@ func recordRecoveredObservation(snap *state.Snapshot, op *state.Operation, resul
 	switch op.Kind {
 	case state.OpDevelop:
 		recordImplSession(snap.Sessions, result.SessionID)
-		if task != nil && result.Passed {
+		if task != nil && result.Passed && result.Cleanup == state.CleanupConfirmed {
 			task.Attempt = fmt.Sprintf("a%d", op.Seq)
 			task.WaitReason = "integration_lane"
 		}
@@ -236,6 +442,122 @@ func recordRecoveryDebit(snap *state.Snapshot, unresolved []*state.Operation) {
 	}
 	// Uncertainty recorded just before the same crash overlaps the run's
 	// last active interval too. Keep the longest remaining allowance.
-	snap.UncertainBudgetMs = max(snap.UncertainBudgetMs, runDebit)
+	snap.UncertainBudgetMs = max(snap.UncertainBudgetMs, snap.RunDebitAtStartMs+runDebit)
 	snap.RecoveryAccountedSeq = snap.OpSeqHighWater
+}
+
+// backfillMissingTipAndAttempt covers v1 single-task snapshots that omit
+// the top-level approved tip or the task attempt. It corroborates the base
+// with the pinned approval and private ref evidence, and recovers the
+// attempt from the matching referenced, cleanup-confirmed seal result and
+// its exact anchor binding. Consistent evidence is required; otherwise the
+// hold is retained for the main reconciliation pass.
+func proveRecoveredCandidate(snap state.Snapshot, task state.TaskState, runDir string) error {
+	if task.TaskParent == "" {
+		return fmt.Errorf("controller: candidate has no durable parent")
+	}
+	if err := workspace.CheckRecoveredCandidate(runDir, snap.Approval.RepoRoot, task.ID, task.Attempt, task.Candidate); err != nil {
+		return err
+	}
+	for i := len(snap.ResultRefs) - 1; i >= 0; i-- {
+		r, err := state.LoadResult(snap.Approval.StateRoot, snap.RunID, snap.ResultRefs[i])
+		if err != nil {
+			return err
+		}
+		if candidateTransition(r) != "" && r.TaskID == task.ID && r.Attempt == task.Attempt &&
+			r.Candidate == task.Candidate && r.TaskParent == task.TaskParent {
+			return nil
+		}
+	}
+	return fmt.Errorf("controller: candidate has no matching referenced seal or integration")
+}
+
+func backfillMissingTipAndAttempt(w *state.Writer, root, runID, runDir string) error {
+	snap := w.Snapshot()
+	needsTip := snap.ApprovedTip == ""
+	needsAttempt := false
+	for _, t := range snap.Tasks {
+		if t.Attempt == "" {
+			needsAttempt = true
+			break
+		}
+	}
+	if !needsTip && !needsAttempt {
+		return nil
+	}
+	// Corroborate the base with the pinned approval and private ref.
+	if needsTip {
+		if snap.Approval.BaseCommit == "" {
+			return nil
+		}
+		if workspace.CheckRecoveredApprovedTip(runDir, snap.Approval.RepoRoot, snap.Approval.BaseCommit) != nil {
+			return nil
+		}
+		next := w.Snapshot()
+		next.ApprovedTip = next.Approval.BaseCommit
+		next.Revision++
+		if err := w.Save(next); err != nil {
+			return err
+		}
+		snap = w.Snapshot()
+	}
+	if !needsAttempt {
+		return nil
+	}
+	// Only the interrupted candidate can supply the missing v1 attempt.
+	// An unrelated historical seal, even with the same commit, supplies no proof.
+	next := w.Snapshot()
+	changed := false
+	for i := range next.Tasks {
+		task := &next.Tasks[i]
+		if task.Attempt != "" || task.Candidate == "" || task.TaskParent == "" ||
+			(task.State != state.TaskReviewing && task.State != state.TaskVerifying) {
+			continue
+		}
+		var expectedAttempt string
+		consistent := true
+		for _, op := range append([]*state.Operation{next.CurrentOperation}, next.Operations...) {
+			if op == nil || op.TaskID != task.ID || op.Candidate != task.Candidate || op.Attempt == "" {
+				continue
+			}
+			if expectedAttempt != "" && expectedAttempt != op.Attempt {
+				consistent = false
+				break
+			}
+			expectedAttempt = op.Attempt
+		}
+		if !consistent {
+			continue
+		}
+		var boundAttempt string
+		var sealSeq uint64
+		for _, seq := range next.ResultRefs {
+			result, err := state.LoadResult(root, runID, seq)
+			if err != nil {
+				return err
+			}
+			if candidateTransition(result) == "" || result.TaskID != task.ID ||
+				result.TaskParent != task.TaskParent || result.Candidate != task.Candidate ||
+				(expectedAttempt != "" && result.Attempt != expectedAttempt) {
+				continue
+			}
+			if boundAttempt != "" && boundAttempt != result.Attempt {
+				consistent = false
+				break
+			}
+			boundAttempt, sealSeq = result.Attempt, seq
+		}
+		if !consistent || boundAttempt == "" ||
+			workspace.CheckRecoveredCandidate(runDir, next.Approval.RepoRoot, task.ID, boundAttempt, task.Candidate) != nil {
+			continue
+		}
+		task.Attempt = boundAttempt
+		task.LastOperationSeq = max(task.LastOperationSeq, sealSeq)
+		changed = true
+	}
+	if changed {
+		next.Revision++
+		return w.Save(next)
+	}
+	return nil
 }

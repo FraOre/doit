@@ -91,6 +91,12 @@ func runReviewTurn(ctx context.Context, a *runReviewArgs) (*runReviewOut, error)
 		return setup, err
 	}
 
+	if a.clocks.plan != nil && a.clocks.plan.resumed && snap.Approval.Config.Sessions.Review != "fresh" {
+		if err := verifyRecoveredSession(snap, a.taskID, phaseName(a.independent), key, reviewPath, childEnv, false); err != nil {
+			return &runReviewOut{verdict: "blocked", blockReason: err.Error()}, nil
+		}
+	}
+
 	deadline := clampAgent(lim, a.clocks.remainingTask(lim), a.clocks.remainingRun(lim))
 	if deadline <= 0 {
 		return &runReviewOut{verdict: "blocked", blockReason: "limit_reached: active budget exhausted"}, nil
@@ -395,6 +401,7 @@ func publishApproved(ctx context.Context, w *state.Writer, store *workspace.Stor
 	seq := snap.OpSeqHighWater + 1
 	nxt := w.Snapshot()
 	nxt.Revision++
+	nxt.PendingPublication = nil
 	nxt.CurrentOperation = &state.Operation{
 		Seq: seq, Kind: state.OpPublish, State: state.OpIntended, TaskID: taskID,
 		TaskParent: taskParent, Candidate: candidate, GateOpSeqs: gateSeqs, ReviewOpSeq: &reviewSeq,
@@ -430,7 +437,8 @@ func publishApproved(ctx context.Context, w *state.Writer, store *workspace.Stor
 			return blockTask(w, store, taskID, detail, clocks)
 		}
 	}
-	for _, path := range []string{store.VerifyPath(taskID, attempt), store.ReviewPath(taskID)} {
+	verifyCheckout := nonEmptyOr(taskSnapshot(&snap, taskID).VerificationCheckout, attempt)
+	for _, path := range []string{store.VerifyPath(taskID, verifyCheckout), store.ReviewPath(taskID)} {
 		if err := store.CheckCheckout(workCtx, path, candidate, parentEnv); err != nil {
 			if git.err != nil {
 				return git.err

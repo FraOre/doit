@@ -74,6 +74,7 @@ type planExecution struct {
 	err          error
 	launchMu     sync.Mutex
 	launchClosed bool
+	resumed      bool
 }
 
 // RunPlan executes approved inputs through the simulated multi-task controller.
@@ -481,9 +482,9 @@ func (p *planExecution) launchDeveloper(id string, task *scheduledTask) error {
 		start := time.Now()
 		result, err := args.runner.Run(inv.ctx, inv.spec)
 		p.observeCleanup(result, err)
-		finished := time.Now()
+		finished := p.clock.now()
 		p.events <- developerEvent{
-			seq: inv.seq, completion: processCompletion{result, err}, elapsed: finished.Sub(start), finished: finished,
+			seq: inv.seq, completion: processCompletion{result, err}, elapsed: time.Since(start), finished: finished,
 		}
 	}()
 	return nil

@@ -8,10 +8,15 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/FraOre/doit/internal/controller"
+	"github.com/FraOre/doit/internal/state"
+	"github.com/FraOre/doit/internal/validate"
+	"github.com/FraOre/doit/internal/workspace"
 )
 
 func TestVersionAndHelp(t *testing.T) {
-	topHelp := "Usage: doit <command>\n\nCommands\n  help [COMMAND]  Show help\n  version         Show the doit version\n  init            Create a private local configuration template\n  validate        Validate a plan and print approval inputs\n"
+	topHelp := "Usage: doit <command>\n\nCommands\n  help [COMMAND]  Show help\n  version         Show the doit version\n  init            Create a private local configuration template\n  validate        Validate a plan and print approval inputs\n  resume          Resume a paused or interrupted run\n"
 	tests := []struct {
 		name       string
 		args       []string
@@ -25,6 +30,7 @@ func TestVersionAndHelp(t *testing.T) {
 		{name: "help version prints usage", args: []string{"help", "version"}, wantStatus: 0, wantStdout: "Usage: doit version\n"},
 		{name: "help init prints usage", args: []string{"help", "init"}, wantStatus: 0, wantStdout: "Usage: doit [--state-dir DIR] init [--repo DIR] [--config FILE]\n"},
 		{name: "help validate prints usage", args: []string{"help", "validate"}, wantStatus: 0, wantStdout: "Usage: doit [--state-dir DIR] validate --plan FILE [--repo DIR] [--config FILE] [--base REV] [--json]\n"},
+		{name: "help resume prints usage", args: []string{"help", "resume"}, wantStatus: 0, wantStdout: "Usage: doit [--state-dir DIR] resume RUN_ID [--recover retry|block]\n"},
 		{name: "version prints dev", args: []string{"version"}, wantStatus: 0, wantStdout: "doit dev\n"},
 		{name: "unknown help topic", args: []string{"help", "unknown"}, wantStatus: 2, wantStderr: "unknown"},
 		{name: "help version extra", args: []string{"help", "version", "extra"}, wantStatus: 2, wantStderr: "extra"},
@@ -366,5 +372,214 @@ func TestInitCLI(t *testing.T) {
 		if got := run([]string{"--state-dir", stateDir, "init", "--repo", repoDir, "extra"}, &stdout, &stderr); got != 2 {
 			t.Fatalf("status=%d want 2", got)
 		}
+	})
+}
+
+func TestResumeCLI(t *testing.T) {
+	setup := func(t *testing.T) (stateDir string) {
+		t.Helper()
+		return t.TempDir()
+	}
+
+	t.Run("parsing and exit codes", func(t *testing.T) {
+		stateDir := setup(t)
+		cases := []struct {
+			name string
+			args []string
+		}{
+			{"missing run id", []string{"resume"}},
+			{"malformed id", []string{"resume", "not-hex"}},
+			{"short id", []string{"resume", "abc"}},
+			{"duplicate recover", []string{"resume", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "--recover", "retry", "--recover", "block"}},
+			{"invalid recover", []string{"resume", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "--recover", "sometimes"}},
+			{"extra arg", []string{"resume", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "extra"}},
+			{"empty ID with extra arg", []string{"resume", "", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+			{"unknown flag", []string{"resume", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "--unknown"}},
+			{"missing recover value", []string{"resume", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "--recover"}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				args := append([]string{"--state-dir", stateDir}, tc.args...)
+				var stdout, stderr bytes.Buffer
+				if got := run(args, &stdout, &stderr); got != 2 {
+					t.Fatalf("status=%d want 2, stderr=%q", got, stderr.String())
+				}
+				if stdout.String() != "" {
+					t.Fatalf("stdout=%q want empty on invalid args", stdout.String())
+				}
+			})
+		}
+	})
+
+	t.Run("unknown run fails closed", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		if got := run([]string{"--state-dir", t.TempDir(), "resume", "ffffffffffffffffffffffffffffffff"}, &stdout, &stderr); got != 1 {
+			t.Fatalf("unknown run status=%d, stderr=%q", got, stderr.String())
+		}
+	})
+
+	t.Run("locked recovery hold and backend", func(t *testing.T) {
+		repoDir, planPath, configPath, stateDir, _ := setupCLIRepo(t)
+		wd, _ := os.Getwd()
+		res, err := validate.Validate(validate.Options{InvokingDir: wd, PlanFile: planPath, RepoDir: repoDir, ConfigFile: configPath, ParentEnv: os.Environ(), StateDir: stateDir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, err := state.CreateRunFromValidation(stateDir, res)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runID := w.RunID()
+		runDir := state.RunDir(res.StateRoot, runID)
+		if _, err := workspace.InitStore(t.Context(), res, runDir, os.Environ()); err != nil {
+			t.Fatal(err)
+		}
+		snap := w.Snapshot()
+		snap.RunStatus = state.RunRunning
+		snap.ApprovedTip = res.BaseCommit
+		snap.Tasks = []state.TaskState{{ID: "alpha", State: state.TaskPending}, {ID: "beta", State: state.TaskImplementing, TaskParent: res.BaseCommit}}
+		snap.Revision++
+		if err := w.Save(snap); err != nil {
+			t.Fatal(err)
+		}
+		// Unresolved intent without result.
+		snap = w.Snapshot()
+		op := state.PaidIntent(snap.OpSeqHighWater+1, state.OpDevelop, "beta", state.RoleDeveloper, 60000)
+		op.TaskParent = res.BaseCommit
+		snap.Operations = append(snap.Operations, op)
+		snap.Reservations.DeveloperAttempts["beta"]++
+		snap.Reservations.DeveloperInvocations++
+		snap.Revision++
+		if err := w.Save(snap); err != nil {
+			t.Fatal(err)
+		}
+		// Live writer fences a second resume.
+		var stdout, stderr bytes.Buffer
+		if got := run([]string{"--state-dir", stateDir, "resume", runID}, &stdout, &stderr); got != 6 {
+			t.Fatalf("live writer status=%d want 6, stderr=%q", got, stderr.String())
+		}
+		if stdout.String() != "" {
+			t.Fatalf("live writer stdout=%q want empty", stdout.String())
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		// A verified approved tip can coexist with a damaged pinned base.
+		// Report the integrity error and keep the durable pause visible.
+		baseRef := filepath.Join(runDir, "git", filepath.FromSlash(workspace.BaseRef))
+		baseData, err := os.ReadFile(baseRef)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(baseRef); err != nil {
+			t.Fatal(err)
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if got := run([]string{"--state-dir", stateDir, "resume", runID, "--recover", "block"}, &stdout, &stderr); got != 1 ||
+			!strings.Contains(stdout.String(), "disposition: paused") ||
+			!strings.Contains(stdout.String(), "approved_tip: "+res.BaseCommit) ||
+			!strings.Contains(stdout.String(), "repair local Git or workspace evidence") ||
+			!strings.Contains(stderr.String(), "recovery integrity failure") {
+			t.Fatalf("integrity hold status=%d stdout=%q stderr=%q", got, stdout.String(), stderr.String())
+		}
+		held, err := state.Load(stateDir, runID)
+		if err != nil || held.RunStatus != state.RunPaused || !held.RecoveryIntegrityHold || held.ReferencesResult(1) {
+			t.Fatalf("integrity error did not leave the operation fenced: %+v %v", held, err)
+		}
+		if err := os.WriteFile(baseRef, baseData, 0600); err != nil {
+			t.Fatal(err)
+		}
+		// Plain resume holds without launches and fences a second run.
+		stdout.Reset()
+		stderr.Reset()
+		if got := run([]string{"--state-dir", stateDir, "resume", runID}, &stdout, &stderr); got != 4 {
+			t.Fatalf("plain hold status=%d want 4, stdout=%q stderr=%q", got, stdout.String(), stderr.String())
+		}
+		out := stdout.String()
+		for _, want := range []string{"run_id: " + runID, "disposition: paused", "approved_tip:", "next_action:"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("hold output missing %q in %q", want, out)
+			}
+		}
+		if strings.Contains(out, "sess-") || strings.Contains(stderr.String(), "sess-") {
+			t.Fatalf("leaked session identifier in hold output")
+		}
+		// Continuation without a backend leaves a durable paused hold.
+		stdout.Reset()
+		stderr.Reset()
+		resumeTestBackend = nil
+		if got := run([]string{"--state-dir", stateDir, "resume", runID, "--recover", "retry"}, &stdout, &stderr); got != 4 {
+			t.Fatalf("backend-unavailable status=%d want 4, stdout=%q stderr=%q", got, stdout.String(), stderr.String())
+		}
+		// Injected fake backend exercises foreground continuation.
+		resumeTestBackend = &resumeBackend{
+			Developers: map[string]*controller.FakeDeveloper{"alpha": {Steps: []controller.DeveloperStep{{Summary: "retry"}}}, "beta": {Steps: []controller.DeveloperStep{{Summary: "beta"}}}},
+			Reviewers:  map[string]*controller.FakeReviewer{"alpha": {Steps: []controller.ReviewStep{{Verdict: "approved", Summary: "ok", Decisions: []string{"ship"}}}}, "beta": {Steps: []controller.ReviewStep{{Verdict: "approved", Summary: "ok", Decisions: []string{"ship"}}}}},
+		}
+		t.Cleanup(func() { resumeTestBackend = nil })
+		invoke := func(id string, want int, extra ...string) {
+			t.Helper()
+			stdout.Reset()
+			stderr.Reset()
+			args := append([]string{"--state-dir", stateDir, "resume", id}, extra...)
+			if got := run(args, &stdout, &stderr); got != want {
+				t.Fatalf("status=%d want %d, stdout=%q stderr=%q", got, want, stdout.String(), stderr.String())
+			}
+		}
+		invoke(runID, 0)
+		invoke(runID, 6)
+		created, err := state.CreateRunFromValidation(stateDir, res)
+		if err != nil {
+			t.Fatal(err)
+		}
+		createdID := created.RunID()
+		if err := created.Close(); err != nil {
+			t.Fatal(err)
+		}
+		resumeTestBackend = nil
+		invoke(createdID, 4)
+		checkpoint, err := state.Load(stateDir, createdID)
+		if err != nil || checkpoint.RunStatus != state.RunPaused || checkpoint.OpSeqHighWater != 0 {
+			t.Fatalf("created run did not durably hold without a backend: %+v %v", checkpoint, err)
+		}
+		if err := os.Remove(configPath); err != nil {
+			t.Fatal(err)
+		}
+		invoke(createdID, 2)
+		w, err = state.Acquire(stateDir, createdID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap = w.Snapshot()
+		snap.StopReason = "stop requested by operator"
+		snap.Revision++
+		if err := w.Save(snap); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		invoke(createdID, 5)
+		invoke(createdID, 6)
+		w, err = state.Acquire(stateDir, runID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap = w.Snapshot()
+		snap.RunStatus, snap.StopReason = state.RunPaused, ""
+		snap.Tasks[0].State, snap.Tasks[1].State = state.TaskBlocked, state.TaskBlocked
+		snap.Revision++
+		if err := w.Save(snap); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(configPath, res.ConfigBytes, 0600); err != nil {
+			t.Fatal(err)
+		}
+		invoke(runID, 3)
+		invoke(runID, 6)
 	})
 }

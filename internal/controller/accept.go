@@ -101,13 +101,25 @@ func (p *planExecution) accept(id string, task *scheduledTask) error {
 	task.clock.startTask()
 	ready := task.ready
 	task.ready = nil
+	alreadySealed := ready.candidate != ""
 	snap := p.w.Snapshot()
 	args := p.implementationArgs(&snap, task)
 	if !p.verifyTip() {
 		task.clock.stopTask()
 		return p.err
 	}
-	out, err := sealImplementation(p.ctx, args, ready.record.Seq, taskSnapshot(&snap, id).TaskParent, ready)
+	cur := taskSnapshot(&snap, id)
+	if alreadySealed && cur.State == state.TaskReviewing && cur.ReviewOpSeq != 0 &&
+		cur.TaskParent == snap.ApprovedTip && len(p.running) == 0 {
+		defer task.clock.stopTask()
+		return publishApproved(p.ctx, p.w, p.store, task.task, id, cur.Candidate, cur.TaskParent,
+			cur.GateOpSeqs, cur.ReviewOpSeq, cur.Attempt, task.clock, p.env)
+	}
+	out := ready
+	var err error
+	if !alreadySealed {
+		out, err = sealImplementation(p.ctx, args, ready.record.Seq, taskSnapshot(&snap, id).TaskParent, ready)
+	}
 	if err != nil || p.ctx.Err() != nil {
 		task.clock.stopTask()
 		return err
@@ -149,12 +161,12 @@ func (p *planExecution) accept(id string, task *scheduledTask) error {
 	}
 	task.clock.startTask()
 	snap = p.w.Snapshot()
-	cur := taskSnapshot(&snap, id)
+	cur = taskSnapshot(&snap, id)
 	candidate, parent, attempt := cur.Candidate, cur.TaskParent, cur.Attempt
 	gates, err := runGateSuite(p.ctx, &runGateArgs{
 		w: p.w, store: p.store, runner: process.New(), task: task.task, taskID: id,
 		candidate: candidate, taskParent: parent, attempt: attempt, parentEnv: p.env,
-		clocks: task.clock, gateOffset: task.gateOffset,
+		clocks: task.clock, gateOffset: task.gateOffset, freshCheckout: alreadySealed,
 	})
 	task.clock.stopTask()
 	if err != nil {
@@ -310,6 +322,7 @@ func (p *planExecution) correct(id, detail string, handoffSeq uint64) error {
 	cur.State, cur.Attempt = state.TaskCorrecting, ""
 	cur.WaitReason = ""
 	cur.GateOpSeqs, cur.ReviewOpSeq = nil, 0
+	cur.VerificationCheckout = ""
 	if handoffSeq != 0 {
 		cur.HandoffResultSeq = handoffSeq
 	}
