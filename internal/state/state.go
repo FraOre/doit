@@ -282,12 +282,21 @@ type Reservations struct {
 }
 
 // RoleUsage is a small normalized usage record per role.
+// ReasoningTokens tracks supplemental reasoning separately and never gates
+// budgets. Unknown counts invocations with unknown chargeable (input/output)
+// tokens so partial coverage survives serialization. Incomplete records
+// chargeable (input/output) gaps and gates token budgets; supplemental
+// (cached/reasoning) gaps are tracked separately in
+// SupplementalIncomplete and never gate budgets.
 type RoleUsage struct {
-	Invocations  int   `json:"invocations"`
-	InputTokens  int64 `json:"input_tokens"`
-	OutputTokens int64 `json:"output_tokens"`
-	CachedTokens int64 `json:"cached_tokens"`
-	Incomplete   bool  `json:"incomplete,omitempty"`
+	Invocations            int   `json:"invocations"`
+	InputTokens            int64 `json:"input_tokens"`
+	OutputTokens           int64 `json:"output_tokens"`
+	CachedTokens           int64 `json:"cached_tokens"`
+	ReasoningTokens        int64 `json:"reasoning_tokens,omitempty"`
+	Unknown                int   `json:"unknown,omitempty"`
+	Incomplete             bool  `json:"incomplete,omitempty"`
+	SupplementalIncomplete bool  `json:"supplemental_incomplete,omitempty"`
 }
 
 // GateEvidence binds a verification outcome to its installed result artifact.
@@ -372,34 +381,39 @@ type Operation struct {
 // the monotonic per-run operation sequence mark maintained by Save: a new
 // intent must take a sequence above it, and Save stamps it.
 type Snapshot struct {
-	Version               int                  `json:"version"`
-	RunID                 string               `json:"run_id"`
-	Revision              uint64               `json:"revision"`
-	Generation            uint64               `json:"generation"`
-	OpSeqHighWater        uint64               `json:"op_seq_high_water"`
-	RecoveryAccountedSeq  uint64               `json:"recovery_accounted_seq,omitempty"`
-	CreatedAt             string               `json:"created_at"`
-	StartedAt             string               `json:"started_at,omitempty"`
-	UpdatedAt             string               `json:"updated_at"`
-	Approval              Approval             `json:"approval"`
-	RunStatus             string               `json:"run_status"`
-	RunActiveMs           int64                `json:"run_active_ms"`
-	RunActiveIncomplete   bool                 `json:"run_active_incomplete"`
-	UncertainBudgetMs     int64                `json:"uncertain_budget_ms"`
-	RunDebitAtStartMs     int64                `json:"run_debit_at_start_ms,omitempty"`
-	Tasks                 []TaskState          `json:"tasks"`
-	Sessions              map[string]string    `json:"sessions"`
-	Reservations          Reservations         `json:"reservations"`
-	Usage                 map[string]RoleUsage `json:"usage"`
-	GateHistory           []GateEvidence       `json:"gate_history"`
-	ReviewHistory         []VerdictEvidence    `json:"review_history"`
-	ResultRefs            []uint64             `json:"result_refs"`
-	CurrentOperation      *Operation           `json:"current_operation"`
-	Operations            []*Operation         `json:"operations,omitempty"`
-	RecoveryIntegrityHold bool                 `json:"recovery_integrity_hold,omitempty"`
-	PendingPublication    *Operation           `json:"pending_publication,omitempty"`
-	ApprovedTip           string               `json:"approved_tip,omitempty"`
-	StopReason            string               `json:"stop_reason,omitempty"`
+	Version               int                    `json:"version"`
+	RunID                 string                 `json:"run_id"`
+	Revision              uint64                 `json:"revision"`
+	Generation            uint64                 `json:"generation"`
+	OpSeqHighWater        uint64                 `json:"op_seq_high_water"`
+	RecoveryAccountedSeq  uint64                 `json:"recovery_accounted_seq,omitempty"`
+	CreatedAt             string                 `json:"created_at"`
+	StartedAt             string                 `json:"started_at,omitempty"`
+	UpdatedAt             string                 `json:"updated_at"`
+	Approval              Approval               `json:"approval"`
+	RunStatus             string                 `json:"run_status"`
+	RunActiveMs           int64                  `json:"run_active_ms"`
+	RunActiveIncomplete   bool                   `json:"run_active_incomplete"`
+	UncertainBudgetMs     int64                  `json:"uncertain_budget_ms"`
+	RunDebitAtStartMs     int64                  `json:"run_debit_at_start_ms,omitempty"`
+	Tasks                 []TaskState            `json:"tasks"`
+	Sessions              map[string]string      `json:"sessions"`
+	Reservations          Reservations           `json:"reservations"`
+	Usage                 map[string]RoleUsage   `json:"usage"`
+	UsageScopes           map[string]RoleUsage   `json:"usage_scopes,omitempty"`
+	UsageBaselines        map[string]UsageCursor `json:"usage_baselines,omitempty"`
+	TurnEvidence          []TurnRecord           `json:"turn_evidence,omitempty"`
+	QuotaObservations     []QuotaObservation     `json:"quota_observations,omitempty"`
+	ObservedSteps         map[string]bool        `json:"observed_steps,omitempty"`
+	GateHistory           []GateEvidence         `json:"gate_history"`
+	ReviewHistory         []VerdictEvidence      `json:"review_history"`
+	ResultRefs            []uint64               `json:"result_refs"`
+	CurrentOperation      *Operation             `json:"current_operation"`
+	Operations            []*Operation           `json:"operations,omitempty"`
+	RecoveryIntegrityHold bool                   `json:"recovery_integrity_hold,omitempty"`
+	PendingPublication    *Operation             `json:"pending_publication,omitempty"`
+	ApprovedTip           string                 `json:"approved_tip,omitempty"`
+	StopReason            string                 `json:"stop_reason,omitempty"`
 }
 
 // Result is one bounded normalized operation outcome stored as an
@@ -427,9 +441,17 @@ type Result struct {
 	GitProcesses         []GitProcess   `json:"git_processes,omitempty"`
 	// Observed usage and timing evidence per invocation. Nil means the
 	// measurement was missing and is recorded explicitly as unknown.
-	InputTokens  *int64 `json:"input_tokens,omitempty"`
-	OutputTokens *int64 `json:"output_tokens,omitempty"`
-	CachedTokens *int64 `json:"cached_tokens,omitempty"`
+	InputTokens     *int64 `json:"input_tokens,omitempty"`
+	OutputTokens    *int64 `json:"output_tokens,omitempty"`
+	CachedTokens    *int64 `json:"cached_tokens,omitempty"`
+	ReasoningTokens *int64 `json:"reasoning_tokens,omitempty"`
+	// Incomplete marks partial coverage without inventing exact billing.
+	// Unattributed marks interrupted observations that cannot be attributed
+	// to their scope. QuotaKind carries a provider-neutral quota signal
+	// observed with the invocation ("quota" or "provider" fence later turns).
+	Incomplete   bool   `json:"incomplete,omitempty"`
+	Unattributed bool   `json:"unattributed,omitempty"`
+	QuotaKind    string `json:"quota_kind,omitempty"`
 	// Phase names the controller phase that produced the result
 	// (for example "develop", "verify:<gate>", "review", "publish").
 	Phase string `json:"phase,omitempty"`
@@ -1028,10 +1050,16 @@ func validateResult(r Result) error {
 			return err
 		}
 	}
-	for _, tok := range []*int64{r.InputTokens, r.OutputTokens, r.CachedTokens} {
+	for _, tok := range []*int64{r.InputTokens, r.OutputTokens, r.CachedTokens, r.ReasoningTokens} {
 		if tok != nil && *tok < 0 {
 			return fmt.Errorf("state: result token observations must not be negative")
 		}
+	}
+	if err := checkText(r.QuotaKind, "result quota kind", maxQuotaKindLen); err != nil {
+		return err
+	}
+	if r.QuotaKind != "" && r.QuotaKind != "quota" && r.QuotaKind != "provider" {
+		return fmt.Errorf("state: result quota kind %q is unknown", r.QuotaKind)
 	}
 	if err := checkText(r.Phase, "result phase", 128); err != nil {
 		return err
@@ -1060,6 +1088,7 @@ var snapshotFields = map[string]bool{
 	"created_at":             true, "started_at": true, "updated_at": true, "approval": true, "run_status": true,
 	"run_active_ms": true, "run_active_incomplete": true, "uncertain_budget_ms": true,
 	"tasks": true, "sessions": true, "reservations": true, "usage": true,
+	"usage_scopes": true, "usage_baselines": true, "turn_evidence": true, "quota_observations": true, "observed_steps": true,
 	"gate_history": true, "review_history": true, "result_refs": true,
 	"current_operation": true,
 	"operations":        true, "approved_tip": true, "stop_reason": true, "pending_publication": true, "recovery_integrity_hold": true, "run_debit_at_start_ms": true,
@@ -1069,7 +1098,8 @@ var resultFields = map[string]bool{
 	"version": true, "seq": true, "run_id": true, "kind": true, "task_id": true,
 	"passed": true, "duration_ms": true, "detail": true, "output_excerpt": true,
 	"cleanup": true, "cleanup_detail": true, "task_parent": true, "candidate": true,
-	"input_tokens": true, "output_tokens": true, "cached_tokens": true,
+	"input_tokens": true, "output_tokens": true, "cached_tokens": true, "reasoning_tokens": true,
+	"incomplete": true, "unattributed": true, "quota_kind": true,
 	"phase": true, "model": true,
 	"pid": true, "pgid": true, "session_id": true, "attempt": true,
 	"git_processes": true, "native": true, "verification_checkout": true,
@@ -1384,9 +1414,26 @@ func validateSnapshot(s Snapshot) error {
 		if strings.TrimSpace(k) == "" {
 			return fmt.Errorf("state: usage key must be nonblank")
 		}
-		if u.Invocations < 0 || u.InputTokens < 0 || u.OutputTokens < 0 || u.CachedTokens < 0 {
-			return fmt.Errorf("state: usage for %q must not be negative", k)
+		if err := validateRoleUsage(u); err != nil {
+			return fmt.Errorf("state: usage for %q is invalid: %v", k, err)
 		}
+		// Legacy per-role keys remain readable; new code also accepts the
+		// known paid roles explicitly.
+	}
+	if err := validateUsageScopes(s.UsageScopes); err != nil {
+		return err
+	}
+	if err := validateUsageBaselines(s.UsageBaselines); err != nil {
+		return err
+	}
+	if err := validateTurnEvidence(s.TurnEvidence); err != nil {
+		return err
+	}
+	if err := validateQuotaObservations(s.QuotaObservations); err != nil {
+		return err
+	}
+	if err := validateObservedSteps(s.ObservedSteps); err != nil {
+		return err
 	}
 	if len(s.ResultRefs) > maxRefs {
 		return fmt.Errorf("state: result_refs exceed %d entries", maxRefs)
@@ -1474,6 +1521,18 @@ func parseSnapshot(data []byte) (Snapshot, error) {
 	if err := json.Unmarshal(data, &s); err != nil {
 		return s, fmt.Errorf("state: snapshot is malformed")
 	}
+	// Canonicalize turn ordering before validation so out-of-order durable
+	// writes from concurrent tasks remain readable; Save writes sorted.
+	slices.SortFunc(s.TurnEvidence, func(a, b TurnRecord) int {
+		switch {
+		case a.Seq < b.Seq:
+			return -1
+		case a.Seq > b.Seq:
+			return 1
+		default:
+			return 0
+		}
+	})
 	if err := validateSnapshot(s); err != nil {
 		return s, err
 	}

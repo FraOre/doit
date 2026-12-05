@@ -315,21 +315,26 @@ func CreateRunWithHooks(root string, appr Approval, hooks FileHooks) (*Writer, e
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	snap := Snapshot{
-		Version:       SnapshotVersion,
-		RunID:         runID,
-		Revision:      1,
-		Generation:    1,
-		CreatedAt:     now,
-		UpdatedAt:     now,
-		Approval:      owned,
-		RunStatus:     RunCreated,
-		Tasks:         []TaskState{},
-		Sessions:      map[string]string{},
-		Reservations:  Reservations{DeveloperAttempts: map[string]int{}, LeadCorrections: map[string]int{}, ReviewCycles: map[string]int{}},
-		Usage:         map[string]RoleUsage{},
-		GateHistory:   []GateEvidence{},
-		ReviewHistory: []VerdictEvidence{},
-		ResultRefs:    []uint64{},
+		Version:           SnapshotVersion,
+		RunID:             runID,
+		Revision:          1,
+		Generation:        1,
+		CreatedAt:         now,
+		UpdatedAt:         now,
+		Approval:          owned,
+		RunStatus:         RunCreated,
+		Tasks:             []TaskState{},
+		Sessions:          map[string]string{},
+		Reservations:      Reservations{DeveloperAttempts: map[string]int{}, LeadCorrections: map[string]int{}, ReviewCycles: map[string]int{}},
+		Usage:             map[string]RoleUsage{},
+		UsageScopes:       map[string]RoleUsage{},
+		UsageBaselines:    map[string]UsageCursor{},
+		TurnEvidence:      []TurnRecord{},
+		QuotaObservations: []QuotaObservation{},
+		ObservedSteps:     map[string]bool{},
+		GateHistory:       []GateEvidence{},
+		ReviewHistory:     []VerdictEvidence{},
+		ResultRefs:        []uint64{},
 	}
 	if err := validateSnapshot(snap); err != nil {
 		cleanup()
@@ -1157,6 +1162,16 @@ func (w *Writer) Save(next Snapshot) error {
 	// Operation results may settle out of order when developer work overlaps.
 	// Keep the durable index canonical independently of completion order.
 	slices.Sort(next.ResultRefs)
+	slices.SortFunc(next.TurnEvidence, func(a, b TurnRecord) int {
+		switch {
+		case a.Seq < b.Seq:
+			return -1
+		case a.Seq > b.Seq:
+			return 1
+		default:
+			return 0
+		}
+	})
 	newOp := addedOperation(w.snap, next)
 	var seqPrev *Operation
 	if newOp == nil {
