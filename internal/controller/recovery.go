@@ -252,7 +252,9 @@ func recoverUncertainResult(w *state.Writer, snap state.Snapshot, op *state.Oper
 	target.State, target.Cleanup, target.CleanupDetail = state.OpCompleted, result.Cleanup, result.CleanupDetail
 	target.SessionID = result.SessionID
 	snap.ResultRefs = append(snap.ResultRefs, op.Seq)
-	recordRecoveredObservation(&snap, op, result)
+	if err := recordRecoveredObservation(&snap, op, result); err != nil {
+		return err
+	}
 	if task := taskSnapshot(&snap, op.TaskID); task != nil {
 		task.LastOperationSeq = max(task.LastOperationSeq, op.Seq)
 	}
@@ -278,7 +280,9 @@ func recoverResult(w *state.Writer, snap state.Snapshot, op *state.Operation, re
 			return err
 		}
 		snap.ResultRefs = append(snap.ResultRefs, op.Seq)
-		recordRecoveredObservation(&snap, op, result)
+		if err := recordRecoveredObservation(&snap, op, result); err != nil {
+			return err
+		}
 	}
 	applyCandidateResult(&snap, result)
 	if task := taskSnapshot(&snap, op.TaskID); task != nil {
@@ -392,10 +396,16 @@ func publicationAcknowledged(op *state.Operation) bool {
 	return op.Kind == state.OpPublish && len(children) != 0 && children[len(children)-1].RefTransactionCommitted
 }
 
-func recordRecoveredObservation(snap *state.Snapshot, op *state.Operation, result state.Result) {
+func recordRecoveredObservation(snap *state.Snapshot, op *state.Operation, result state.Result) error {
 	task := taskSnapshot(snap, op.TaskID)
 	if op.Paid && result.PID > 0 {
-		addUsage(snap, op.Role, result.InputTokens, result.OutputTokens, result.CachedTokens)
+		if result.UsageSession != "" || result.UsageSnapshot != nil || len(result.UsageSteps) != 0 {
+			if err := applyResultUsage(snap, result, op.Role, result.Phase, result.Model, result.DurationMs); err != nil {
+				return err
+			}
+		} else {
+			addUsage(snap, op.Role, result.InputTokens, result.OutputTokens, result.CachedTokens)
+		}
 	}
 	if task != nil {
 		task.ActiveMs = max(task.ActiveMs, op.TaskActiveAtIntentMs+result.DurationMs)
@@ -416,6 +426,7 @@ func recordRecoveredObservation(snap *state.Snapshot, op *state.Operation, resul
 			Passed: result.Passed, ResultSeq: op.Seq,
 		})
 	}
+	return nil
 }
 
 func recordRecoveryDebit(snap *state.Snapshot, unresolved []*state.Operation) {
@@ -438,6 +449,15 @@ func recordRecoveryDebit(snap *state.Snapshot, unresolved []*state.Operation) {
 			usage := snap.Usage[op.Role]
 			usage.Incomplete = true
 			snap.Usage[op.Role] = usage
+			if op.Native != nil && op.Native.ResumeID != "" {
+				if cursor, ok := snap.UsageBaselines[op.Native.ResumeID]; ok && cursor.CursorVerified && cursor.ThreadSessionID == op.Native.ResumeID {
+					cursor.Unattributed = true
+					cursor.InterruptionTask = op.TaskID
+					cursor.InterruptionKind = "process"
+					cursor.InterruptionReason = "paid resume interrupted before usage result was durable"
+					snap.UsageBaselines[op.Native.ResumeID] = cursor
+				}
+			}
 		}
 	}
 	// Uncertainty recorded just before the same crash overlaps the run's

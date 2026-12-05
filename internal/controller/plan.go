@@ -532,11 +532,11 @@ func (p *planExecution) launchDeveloper(id string, task *scheduledTask) error {
 		}
 		return nil
 	}
-	if reason := usageHold(snap.Usage[state.RoleReviewer], p.limits.ReviewerTokens); reason != "" {
+	if reason := paidUsageHold(snap, state.RoleReviewer, p.limits.ReviewerTokens); reason != "" {
 		p.hold = "reviewer " + reason
 		return nil
 	}
-	if reason := usageHold(snap.Usage[state.RoleDeveloper], p.limits.DeveloperTokens); reason != "" {
+	if reason := paidUsageHold(snap, state.RoleDeveloper, p.limits.DeveloperTokens); reason != "" {
 		p.hold = "developer " + reason
 		return nil
 	}
@@ -769,4 +769,22 @@ func (p *planExecution) guardStart(start func() error) error {
 		return state.ErrFenced
 	}
 	return start()
+}
+
+// holdObservedNativeUsage evaluates the controller's next snapshot before it
+// is committed. A blocking observation closes admission under the launch
+// fence first, while already-started work is allowed to settle.
+func (p *planExecution) holdObservedNativeUsage(snap state.Snapshot, role, invocationHold string) {
+	reason := invocationHold
+	if reason == "" {
+		limit := p.limits.DeveloperTokens
+		if role == state.RoleReviewer {
+			limit = p.limits.ReviewerTokens
+		}
+		reason = paidUsageHold(snap, role, limit)
+	}
+	if reason != "" {
+		p.closeAdmissions()
+		p.hold = role + " " + reason
+	}
 }

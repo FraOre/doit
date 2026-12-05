@@ -17,6 +17,44 @@ import (
 	"github.com/FraOre/doit/internal/process"
 )
 
+func TestUsageCursorAndQuotaEvidence(t *testing.T) {
+	if got := quotaKind("service unavailable for request req-429"); got != "" {
+		t.Fatalf("request id classified as quota: %q", got)
+	}
+	if got := quotaKind("HTTP 429 from provider"); got != QuotaKindRateLimit {
+		t.Fatalf("HTTP status 429 = %q", got)
+	}
+	terminals := &streamState{}
+	for _, line := range []string{`{"type":"error","message":"temporary failure"}`, `{"type":"error","message":"HTTP 429"}`} {
+		if fatal := parseStreamLine([]byte(line), terminals); fatal != "" {
+			t.Fatalf("parse terminal: %s", fatal)
+		}
+	}
+	if kind, _, _ := quotaSignalFromState(terminals); kind != QuotaKindRateLimit {
+		t.Fatalf("later quota event lost: %q", kind)
+	}
+	st := &streamState{sessions: []string{"thr-a"}, turnCompleted: 1, completedUsage: []rawUsage{{input: int64Ptr(10), output: int64Ptr(2), present: true}}}
+	base := int64(1)
+	var out Result
+	fillUsage(&out, st, Request{OpID: "op-a", ResumeSessionID: "thr-a", Baseline: &Usage{SessionID: "thr-b", Scope: UsageScopeCumulativeSnapshot, InputTokens: &base, OutputTokens: &base}}, false)
+	if !out.Usage.Incomplete || out.Usage.InputTokens != nil || out.Snapshot != nil {
+		t.Fatalf("mismatched cursor was used: %+v", out)
+	}
+	out = Result{}
+	fillUsage(&out, st, Request{OpID: "op-a", ResumeSessionID: "thr-other", Baseline: &Usage{InputTokens: &base, OutputTokens: &base}}, false)
+	if !out.Usage.Incomplete || out.Usage.InputTokens != nil || out.Snapshot != nil {
+		t.Fatalf("mismatched resumed thread was used: %+v", out)
+	}
+	out = Result{}
+	st.incomplete = true
+	fillUsage(&out, st, Request{OpID: "op-a"}, false)
+	if !out.Usage.Incomplete || out.Snapshot != nil {
+		t.Fatalf("incomplete stream published complete usage/cursor: %+v", out)
+	}
+}
+
+func int64Ptr(v int64) *int64 { return &v }
+
 func intVal(t *testing.T, p *int64, what string) int64 {
 	t.Helper()
 	if p == nil {

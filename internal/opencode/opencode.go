@@ -82,6 +82,8 @@ const (
 	MaxDiagnosticsBytes = 256 << 10
 	// MaxDiagnosticsLines bounds the number of tolerated diagnostics lines.
 	MaxDiagnosticsLines = 1000
+	// MaxStepUsageRecords bounds normalized per-part records returned per call.
+	MaxStepUsageRecords = 4096
 	// SessionListMaxCount is the approved listing bound for resume lookup.
 	SessionListMaxCount = 100
 	// PinnedVersion is the ADR 0001 compatibility baseline.
@@ -207,6 +209,15 @@ type Usage struct {
 	CountedSteps    int
 }
 
+// StepUsageObservation is one validated, deduplicated native step_finish
+// measurement. SessionID+PartID is its stable cross-invocation identity.
+// Nil counters were absent in the native event and remain unknown.
+type StepUsageObservation struct {
+	SessionID                                                string
+	PartID                                                   string
+	InputTokens, OutputTokens, CachedTokens, ReasoningTokens *int64
+}
+
 // Quota is a bounded structured quota or rate-limit observation. Known is
 // true only when a reliable structured native error (error.type/message)
 // carries an explicit quota or rate-limit signal; arbitrary stdout/stderr
@@ -225,11 +236,15 @@ type Quota struct {
 
 // Result is the typed observation for one invocation.
 type Result struct {
-	SessionID     string
-	Outcome       string // "ready", "blocked" or "" when no valid envelope
-	Summary       string
-	BlockReason   string
-	Usage         Usage
+	SessionID   string
+	Outcome     string // "ready", "blocked" or "" when no valid envelope
+	Summary     string
+	BlockReason string
+	Usage       Usage
+	// StepUsage contains at most MaxStepUsageRecords unique native parts.
+	// When truncated, Usage.Incomplete is true. Mixed sessions or contradictory
+	// duplicates suppress the collection entirely.
+	StepUsage     []StepUsageObservation
 	Quota         Quota
 	ExitCode      int
 	Exited        bool
@@ -993,27 +1008,29 @@ var recognizedTypes = map[string]bool{
 
 // streamState accumulates one invocation's observations locally.
 type streamState struct {
-	sessions       []string
-	seen           map[string]bool
-	seenParts      map[string]bool
-	seenTokens     map[string]pinnedTokensSnapshot
-	contradictory  bool
-	quotaSignal    *terminalError
-	inputSum       int64
-	outputSum      int64
-	cachedSum      int64
-	reasonSum      int64
-	hasInput       bool
-	hasOutput      bool
-	hasCached      bool
-	hasReason      bool
-	countedSteps   int
-	incomplete     bool
-	text           map[textPartID][]byte
-	lastText       textPartID
-	pendingUsage   map[string]bool
-	completedUsage map[string]bool
-	terminal       *terminalError
+	sessions           []string
+	seen               map[string]bool
+	seenParts          map[string]bool
+	seenTokens         map[string]pinnedTokensSnapshot
+	contradictory      bool
+	quotaSignal        *terminalError
+	inputSum           int64
+	outputSum          int64
+	cachedSum          int64
+	reasonSum          int64
+	hasInput           bool
+	hasOutput          bool
+	hasCached          bool
+	hasReason          bool
+	countedSteps       int
+	stepUsage          []StepUsageObservation
+	stepUsageTruncated bool
+	incomplete         bool
+	text               map[textPartID][]byte
+	lastText           textPartID
+	pendingUsage       map[string]bool
+	completedUsage     map[string]bool
+	terminal           *terminalError
 	// terminalType carries the structured error.type for classification.
 	diagnLines int
 	diagnBytes int64
@@ -1313,7 +1330,7 @@ func quotaKind(message, errType string) string {
 			return QuotaKindRateLimit
 		}
 	}
-	if containsStandalone429(lower) {
+	if explicitHTTP429(lower) {
 		return QuotaKindRateLimit
 	}
 	for _, m := range []string{
@@ -1327,21 +1344,9 @@ func quotaKind(message, errType string) string {
 	return ""
 }
 
-// containsStandalone429 reports whether "429" appears as a standalone token
-// rather than as part of a longer digit run (for example "14290").
-func containsStandalone429(lower string) bool {
-	for i := 0; i+3 <= len(lower); i++ {
-		if lower[i] != '4' || lower[i+1] != '2' || lower[i+2] != '9' {
-			continue
-		}
-		beforeOK := i == 0 || lower[i-1] < '0' || lower[i-1] > '9'
-		afterOK := i+3 >= len(lower) || lower[i+3] < '0' || lower[i+3] > '9'
-		if beforeOK && afterOK {
-			return true
-		}
-	}
-	return false
-}
+var explicit429Status = regexp.MustCompile(`(?i)\b(?:http(?:[ -]status)?[ :=#]*|status[ :=#]+)429\b`)
+
+func explicitHTTP429(message string) bool { return explicit429Status.MatchString(message) }
 
 // classifyTerminal maps reliable structured native signals to
 // permission/quota/provider. It consults the structured error.type and
@@ -1495,6 +1500,15 @@ func parseStreamLine(line []byte, st *streamState) (fatal string) {
 				st.incomplete = true
 				return ""
 			}
+		}
+		if len(st.stepUsage) < MaxStepUsageRecords {
+			st.stepUsage = append(st.stepUsage, StepUsageObservation{
+				SessionID: sess, PartID: part, InputTokens: copyPtr(in), OutputTokens: copyPtr(out),
+				CachedTokens: copyPtr(cached), ReasoningTokens: copyPtr(reason),
+			})
+		} else {
+			st.stepUsageTruncated = true
+			st.incomplete = true
 		}
 		complete := in != nil && out != nil
 		if in != nil {
@@ -2194,6 +2208,14 @@ func observationID(session string, counted int, opID string) string {
 }
 
 func fillUsage(out *Result, st *streamState, opID string, interrupted bool) {
+	// Contributions from multiple sessions cannot be attributed to one usage
+	// observation; contradictory duplicates likewise have no safe lower bound.
+	if len(st.sessions) != 1 || st.contradictory {
+		st.hasInput, st.hasOutput, st.hasCached, st.hasReason = false, false, false, false
+		out.StepUsage = nil
+	} else {
+		out.StepUsage = append([]StepUsageObservation(nil), st.stepUsage...)
+	}
 	if st.hasInput {
 		v := st.inputSum
 		out.Usage.InputTokens = &v
@@ -2210,7 +2232,7 @@ func fillUsage(out *Result, st *streamState, opID string, interrupted bool) {
 		v := st.reasonSum
 		out.Usage.ReasoningTokens = &v
 	}
-	out.Usage.Incomplete = st.incomplete || st.contradictory || len(st.pendingUsage) != 0 || !st.hasInput || !st.hasOutput
+	out.Usage.Incomplete = st.incomplete || st.contradictory || st.stepUsageTruncated || len(st.pendingUsage) != 0 || !st.hasInput || !st.hasOutput
 	// Conflicting session identities can never report complete coverage:
 	// the sums below span sessions and stay a lower bound at best.
 	if len(st.sessions) != 1 {

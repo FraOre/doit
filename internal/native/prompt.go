@@ -211,6 +211,7 @@ func BuildReviewPrompt(task validate.Task, opID, taskParent, candidate string, g
 	}
 	fmt.Fprintf(&p.b, "Candidate commit under review (immutable): %s\n", strings.TrimSpace(candidate))
 	p.b.WriteString("Inspect the candidate and its diff locally. Run only targeted diagnostic tests within the review checkout isolation.\n")
+	p.b.WriteString("Block only concrete defects that affect core functionality, data integrity, essential safety guarantees, or cause uncontrolled resource consumption. Put minor defects, rare edge cases with limited impact, speculative concerns, optional improvements, refactoring, and optimizations in the backlog. Approve when no blocking defect remains.\n")
 	if len(task.AcceptanceCriteria) > 0 {
 		p.b.WriteString("Acceptance criteria:\n")
 		for i, c := range task.AcceptanceCriteria {

@@ -23,6 +23,7 @@ type Options struct {
 
 // Result is the reusable typed validation outcome for a later start.
 type Result struct {
+	Warnings       []string
 	PlanBytes      []byte
 	ConfigBytes    []byte
 	PlanSHA256     string
@@ -213,6 +214,7 @@ func Validate(opts Options) (*Result, error) {
 	digest := approvalDigest(repoRoot, baseCommit, planHash, configPath, configHash, stateRoot, fp)
 
 	return &Result{
+		Warnings:       executionWarnings(cfg.Limits),
 		PlanBytes:      planBytes,
 		ConfigBytes:    configBytes,
 		PlanSHA256:     planHash,
@@ -234,6 +236,19 @@ func Validate(opts Options) (*Result, error) {
 		ApprovalDigest: digest,
 		TaskOrder:      append([]string{}, plan.TaskOrder...),
 	}, nil
+}
+
+func executionWarnings(l Limits) []string {
+	var warnings []string
+	firstTakeoverReviews := l.DevelopmentAttempts + 1
+	firstTakeoverReviewerInvocations := l.DevelopmentAttempts + 2
+	if l.TechnicalLeadCorrections > 0 && l.ReviewCycles < firstTakeoverReviews {
+		warnings = append(warnings, fmt.Sprintf("review_cycles (%d) is below the %d needed to reach review-driven lead takeover after all %d ordinary development attempts; increase review_cycles to at least %d", l.ReviewCycles, firstTakeoverReviews, l.DevelopmentAttempts, firstTakeoverReviews))
+	}
+	if l.TechnicalLeadCorrections > 0 && l.ReviewerInvocations < firstTakeoverReviewerInvocations {
+		warnings = append(warnings, fmt.Sprintf("reviewer_invocations (%d) is below the global minimum of %d needed to reach review-driven lead takeover after all %d ordinary development attempts; increase reviewer_invocations to at least %d", l.ReviewerInvocations, firstTakeoverReviewerInvocations, l.DevelopmentAttempts, firstTakeoverReviewerInvocations))
+	}
+	return warnings
 }
 
 func readBounded(path string, limit int) ([]byte, error) {

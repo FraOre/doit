@@ -237,8 +237,8 @@ operation sequence. Keep stdout machine-readable in JSON mode.
 
 | Output | Core JSON fields in addition to `version` |
 | --- | --- |
-| `validate` | `approval_digest`, `plan_sha256`, `config_sha256`, `base_commit`, `task_order` |
-| `status` | `run_id`, `status`, `active_tasks`, `reason_code`, `approved_commit`, `tasks` |
+| `validate` | `approval_digest`, `plan_sha256`, `config_sha256`, `base_commit`, `task_order`; optional `warnings` when configured limits may prevent review-driven lead takeover |
+| `status` | `run_id`, `status`, `active_tasks`, `reason_code`, `approved_commit`, `tasks`, per-role `usage`, `usage_scope_count`, `usage_baseline_count`, `turn_evidence_count`, `quota_observation_count`, `quota_hold` |
 | `logs` | One JSON record per line with `seq`, `time`, `run_id`, `task_id`, `operation_id`, `kind`, `reason_code` and bounded `detail`. |
 | `report` | Status fields plus `base_commit`, `private_git_path`, `approved_ref`, `as_of`, `active_ms`, `elapsed_ms`, `active_process_ms` and role-keyed `usage`. Its task entries include gate and review histories, decisions, workspace path, remembered parent, integrated checkpoint ID, active duration and shared-resource wait reason. |
 
@@ -256,8 +256,12 @@ never started. When recovery has incomplete active timing, set
 as `uncertain_budget_ms`, separately from measured time.
 
 Status and reports mask session identifiers and omit raw prompts, process
-environments and auth data. Stable reason codes include `approval_mismatch`,
-`workspace_drift`, `verification_failed`, `invalid_verdict`,
+environments and auth data. Status exposes aggregate input/output totals and
+unknown counts by role. Its usage scope, baseline, turn evidence, and quota
+fields are counts that do not return provider scope, model, or session
+identifiers. An incomplete role meter is partial or unknown and pauses before
+another paid turn when its configured token limit applies. Stable reason codes
+include `approval_mismatch`, `workspace_drift`, `verification_failed`, `invalid_verdict`,
 `session_unverified`, `native_incompatible`, `process_uncertain`, `quota_limited`,
 `usage_incomplete` and `limit_reached`. Reports name the approved ref and
 exact commit, plus the blocked task paths. The owner can inspect or fetch the

@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"strings"
 	"time"
 
 	"github.com/FraOre/doit/internal/state"
@@ -9,19 +10,24 @@ import (
 // PlanStatus is the read-only, internal status projection for a simulated
 // multi-task run. Durable operation artifacts remain authoritative.
 type PlanStatus struct {
-	RunID                string                     `json:"run_id"`
-	RunStatus            string                     `json:"status"`
-	StopReason           string                     `json:"stop_reason,omitempty"`
-	ApprovedTip          string                     `json:"approved_commit,omitempty"`
-	AsOf                 time.Time                  `json:"as_of"`
-	ElapsedMs            int64                      `json:"elapsed_ms"`
-	RunActiveMs          int64                      `json:"active_ms"`
-	ActiveTimeIncomplete bool                       `json:"active_time_incomplete"`
-	UncertainBudgetMs    int64                      `json:"uncertain_budget_ms"`
-	OperationSeq         uint64                     `json:"operation_seq"`
-	Tasks                []PlanTaskStatus           `json:"tasks"`
-	ActiveTasks          []PlanTaskStatus           `json:"active_tasks"`
-	Usage                map[string]state.RoleUsage `json:"usage"`
+	RunID                 string                     `json:"run_id"`
+	RunStatus             string                     `json:"status"`
+	StopReason            string                     `json:"stop_reason,omitempty"`
+	ApprovedTip           string                     `json:"approved_commit,omitempty"`
+	AsOf                  time.Time                  `json:"as_of"`
+	ElapsedMs             int64                      `json:"elapsed_ms"`
+	RunActiveMs           int64                      `json:"active_ms"`
+	ActiveTimeIncomplete  bool                       `json:"active_time_incomplete"`
+	UncertainBudgetMs     int64                      `json:"uncertain_budget_ms"`
+	OperationSeq          uint64                     `json:"operation_seq"`
+	Tasks                 []PlanTaskStatus           `json:"tasks"`
+	ActiveTasks           []PlanTaskStatus           `json:"active_tasks"`
+	Usage                 map[string]state.RoleUsage `json:"usage"`
+	UsageScopeCount       int                        `json:"usage_scope_count"`
+	UsageBaselineCount    int                        `json:"usage_baseline_count"`
+	TurnEvidenceCount     int                        `json:"turn_evidence_count"`
+	QuotaObservationCount int                        `json:"quota_observation_count"`
+	QuotaHold             bool                       `json:"quota_hold"`
 }
 
 // PlanTaskStatus identifies the current durable phase and checkpoint for a
@@ -53,6 +59,9 @@ func ProjectPlanStatus(snap state.Snapshot, asOf time.Time) PlanStatus {
 		AsOf: asOf.UTC(), RunActiveMs: snap.RunActiveMs, ActiveTimeIncomplete: snap.RunActiveIncomplete,
 		UncertainBudgetMs: snap.UncertainBudgetMs, OperationSeq: snap.OpSeqHighWater,
 		Tasks: make([]PlanTaskStatus, 0, len(snap.Tasks)), ActiveTasks: []PlanTaskStatus{}, Usage: cloneUsage(snap.Usage),
+		UsageScopeCount: len(snap.UsageScopes), UsageBaselineCount: len(snap.UsageBaselines),
+		TurnEvidenceCount: len(snap.TurnEvidence), QuotaObservationCount: len(snap.QuotaObservations),
+		QuotaHold: snap.RunStatus == state.RunPaused && strings.Contains(snap.StopReason, "quota"),
 	}
 	startValue := snap.StartedAt
 	if startValue == "" {

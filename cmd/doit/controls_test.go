@@ -897,6 +897,56 @@ func TestRunControls(t *testing.T) {
 	})
 }
 
+func TestStatusUsageSummaryIsSafe(t *testing.T) {
+	repoDir, planPath, configPath, stateDir, _, _ := setupControlsFixture(t, "approved", "", "")
+	res, err := validate.Validate(validate.Options{InvokingDir: repoDir, PlanFile: planPath, RepoDir: repoDir, ConfigFile: configPath, ParentEnv: os.Environ(), StateDir: stateDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := state.CreateRunFromValidation(stateDir, res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := w.Snapshot()
+	snap.Usage = map[string]state.RoleUsage{state.RoleReviewer: {Invocations: 1, InputTokens: 25, Unknown: 1, Incomplete: true}}
+	snap.UsageScopes = map[string]state.RoleUsage{"reviewer:private-scope": {InputTokens: 25}}
+	snap.UsageBaselines = map[string]state.UsageCursor{"private-session": {Session: "private-session", Role: state.RoleReviewer, UpdatedSeq: 1}}
+	snap.TurnEvidence = []state.TurnRecord{{Seq: 1, OpID: state.FormatOpID(1), Role: state.RoleReviewer, Phase: "review", Model: "private-model"}}
+	if err := state.RecordQuota(&snap, 1, state.RoleReviewer, "private-scope", "quota", "private provider excerpt"); err != nil {
+		t.Fatal(err)
+	}
+	snap.RunStatus, snap.StopReason = state.RunPaused, "reviewer quota_exhausted: observed"
+	snap.Revision++
+	if err := w.Save(snap); err != nil {
+		t.Fatal(err)
+	}
+	runID := w.RunID()
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	status, out, errOut := runCLI(t, []string{"--state-dir", stateDir, "status", runID, "--json"})
+	if status != 0 || errOut != "" {
+		t.Fatalf("status=%d stdout=%q stderr=%q", status, out, errOut)
+	}
+	var got map[string]any
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"usage", "usage_scope_count", "usage_baseline_count", "turn_evidence_count", "quota_observation_count", "quota_hold"} {
+		if _, ok := got[key]; !ok {
+			t.Fatalf("status missing %q: %v", key, got)
+		}
+	}
+	if got["quota_hold"] != true || got["usage_scope_count"] != float64(1) {
+		t.Fatalf("status usage summary = %v", got)
+	}
+	for _, secret := range []string{"private-session", "private-scope", "private-model", "private provider excerpt"} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("status leaked %q: %s", secret, out)
+		}
+	}
+}
+
 func testConcurrentNativeDevelopers(t *testing.T) {
 	for _, action := range []string{"pause", "stop", "SIGTERM"} {
 		t.Run(action, func(t *testing.T) {

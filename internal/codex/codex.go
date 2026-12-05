@@ -861,15 +861,16 @@ func needsStrict(cfg Config) bool {
 
 // streamState accumulates one invocation's observations locally.
 type streamState struct {
-	sessions       []string
-	seen           map[string]bool
-	turnStarted    int
-	turnCompleted  int
-	completedUsage []rawUsage
-	turnFailed     *terminalError
-	errorEvent     *terminalError
-	incomplete     bool
-	parsedB        int64
+	sessions         []string
+	seen             map[string]bool
+	turnStarted      int
+	turnCompleted    int
+	completedUsage   []rawUsage
+	turnFailed       *terminalError
+	errorEvent       *terminalError
+	quotaObservation *terminalError
+	incomplete       bool
+	parsedB          int64
 }
 
 type terminalError struct {
@@ -1068,6 +1069,9 @@ func parseStreamLine(line []byte, st *streamState) (fatal string) {
 		if !ok {
 			return "protocol: turn.failed is missing error detail"
 		}
+		if st.quotaObservation == nil && quotaKind(msg) != "" {
+			st.quotaObservation = &terminalError{message: msg}
+		}
 		if st.turnFailed == nil {
 			st.turnFailed = &terminalError{message: msg}
 		}
@@ -1076,6 +1080,9 @@ func parseStreamLine(line []byte, st *streamState) (fatal string) {
 		msg, ok := extractErrorMessage(obj)
 		if !ok {
 			return "protocol: error event is missing error detail"
+		}
+		if st.quotaObservation == nil && quotaKind(msg) != "" {
+			st.quotaObservation = &terminalError{message: msg}
 		}
 		if st.errorEvent == nil {
 			st.errorEvent = &terminalError{message: msg}
@@ -1132,28 +1139,18 @@ func quotaKind(message string) string {
 			return QuotaKindRateLimit
 		}
 	}
-	if containsStandalone429(lower) {
+	if explicitHTTP429(lower) {
 		return QuotaKindRateLimit
 	}
 	return ""
 }
 
+var explicit429Status = regexp.MustCompile(`(?i)\b(?:http(?:[ -]status)?[ :=#]*|status[ :=#]+)429\b`)
+
+func explicitHTTP429(message string) bool { return explicit429Status.MatchString(message) }
+
 // containsStandalone429 reports whether "429" appears as a standalone token
 // rather than as part of a longer digit run (for example "14290").
-func containsStandalone429(lower string) bool {
-	for i := 0; i+3 <= len(lower); i++ {
-		if lower[i] != '4' || lower[i+1] != '2' || lower[i+2] != '9' {
-			continue
-		}
-		beforeOK := i == 0 || lower[i-1] < '0' || lower[i-1] > '9'
-		afterOK := i+3 >= len(lower) || lower[i+3] < '0' || lower[i+3] > '9'
-		if beforeOK && afterOK {
-			return true
-		}
-	}
-	return false
-}
-
 // classifyTerminal maps reliable structured native signals to
 // permission/provider/quota. Arbitrary prose is never consulted here; only
 // structured turn.failed/error messages reach this function.
@@ -1744,6 +1741,20 @@ func fillUsage(out *Result, st *streamState, req Request, interrupted bool) {
 	if conflictingSessions {
 		out.Usage.Incomplete = true
 	}
+	if st.incomplete {
+		out.Usage.Incomplete = true
+	}
+	// A mismatched resumed thread cannot produce either a delta or a reusable cursor.
+	if req.ResumeSessionID != "" && (len(st.sessions) != 1 || st.sessions[0] != req.ResumeSessionID) {
+		out.Usage.Incomplete = true
+		return
+	}
+	if req.ResumeSessionID != "" && req.Baseline != nil &&
+		(req.Baseline.SessionID != "" || req.Baseline.Scope != "") &&
+		(req.Baseline.SessionID != req.ResumeSessionID || req.Baseline.Scope != UsageScopeCumulativeSnapshot) {
+		out.Usage.Incomplete = true
+		return
+	}
 	// Derive the observed cumulative counters from the single turn.completed.
 	var obs *rawUsage
 	if len(st.completedUsage) == 1 {
@@ -1820,6 +1831,11 @@ func fillUsage(out *Result, st *streamState, req Request, interrupted bool) {
 		return
 	}
 	base := req.Baseline
+	if (base.SessionID != "" || base.Scope != "") &&
+		(base.SessionID != st.sessions[0] || base.Scope != UsageScopeCumulativeSnapshot) {
+		out.Usage.Incomplete = true
+		return
+	}
 	delta := func(o, b *int64) (*int64, bool) {
 		if o == nil || b == nil {
 			return nil, false
@@ -1905,7 +1921,7 @@ func annotateUsageScope(out *Result, st *streamState, opID string) {
 // stay nil and cached/reasoning stay supplemental.
 func populateSnapshot(out *Result, st *streamState, req Request, obsInput, obsOutput, obsCached, obsReason *int64, obsIncomplete bool) {
 	out.Snapshot = nil
-	if len(st.sessions) != 1 {
+	if len(st.sessions) != 1 || st.incomplete || (req.ResumeSessionID != "" && st.sessions[0] != req.ResumeSessionID) {
 		return
 	}
 	if len(st.completedUsage) != 1 {
@@ -1963,6 +1979,9 @@ func terminalMessageFromState(st *streamState) string {
 // first. Generic terminals never hide an explicit quota signal carried by
 // the other event.
 func quotaSignalFromState(st *streamState) (kind, detail, session string) {
+	if st.quotaObservation != nil {
+		return quotaKind(st.quotaObservation.message), strings.TrimSpace(st.quotaObservation.message), st.quotaObservation.session
+	}
 	if st.turnFailed != nil {
 		if k := quotaKind(st.turnFailed.message); k != "" {
 			return k, strings.TrimSpace(st.turnFailed.message), st.turnFailed.session
@@ -2466,13 +2485,11 @@ func Run(ctx context.Context, runner *process.Runner, cfg Config, req Request, c
 		kind := classifyTerminal(terminalMsg)
 		// An explicit quota/rate-limit signal collected from either
 		// terminal event survives a generic terminal that arrived first.
-		if kind == "" || kind == KindProtocol {
-			if qk, _, _ := quotaSignalFromState(st); qk != "" {
-				if qk == QuotaKindQuota {
-					kind = KindQuota
-				} else {
-					kind = KindProvider
-				}
+		if qk, _, _ := quotaSignalFromState(st); qk != "" {
+			if qk == QuotaKindQuota {
+				kind = KindQuota
+			} else {
+				kind = KindProvider
 			}
 		}
 		switch kind {

@@ -283,12 +283,12 @@ func RunSingleTask(ctx context.Context, opts StartOptions) (*Outcome, error) {
 			err = blockTask(w, store, taskID, reason, clocks)
 			break
 		}
-		if reason := usageHold(snap.Usage[state.RoleReviewer], limits.ReviewerTokens); reason != "" {
+		if reason := paidUsageHold(snap, state.RoleReviewer, limits.ReviewerTokens); reason != "" {
 			err = pauseTask(w, taskID, "reviewer "+reason, clocks)
 			break
 		}
 		if role == state.RoleDeveloper {
-			if reason := usageHold(snap.Usage[role], limits.DeveloperTokens); reason != "" {
+			if reason := paidUsageHold(snap, role, limits.DeveloperTokens); reason != "" {
 				err = pauseTask(w, taskID, "developer "+reason, clocks)
 				break
 			}
@@ -507,15 +507,9 @@ func approvalLimits(snap state.Snapshot) validate.Limits {
 	return lim
 }
 
-func usageHold(usage state.RoleUsage, limit *int64) string {
-	if limit == nil {
-		return ""
-	}
-	if usage.Incomplete {
-		return "usage_incomplete: token telemetry unknown"
-	}
-	if usage.InputTokens >= *limit || usage.OutputTokens >= *limit-usage.InputTokens {
-		return "limit_reached: tokens exhausted"
+func paidUsageHold(snap state.Snapshot, role string, limit *int64) string {
+	if reason, blocked := state.ShouldBlockPaidTurn(snap, role, limit); blocked {
+		return reason
 	}
 	return ""
 }
@@ -705,8 +699,12 @@ func prepareImplementation(ctx context.Context, a *runImplArgs, background bool)
 		return nil, &runImplOut{launchFailed: true, diagnostics: "execution interrupted"}, nil
 	}
 	snap = w.Snapshot()
-	if a.clocks.plan != nil && role == state.RoleDeveloper {
-		if reason := usageHold(snap.Usage[role], lim.DeveloperTokens); reason != "" {
+	if a.clocks.plan != nil {
+		limit := lim.DeveloperTokens
+		if role == state.RoleReviewer {
+			limit = lim.ReviewerTokens
+		}
+		if reason := paidUsageHold(snap, role, limit); reason != "" {
 			return nil, &runImplOut{pauseReason: "developer " + reason}, nil
 		}
 	}

@@ -17,6 +17,27 @@ import (
 	"github.com/FraOre/doit/internal/process"
 )
 
+func TestUsageDisputesAndQuotaEvidence(t *testing.T) {
+	if got := quotaKind("service unavailable for request req-429", ""); got != "" {
+		t.Fatalf("request id classified as quota: %q", got)
+	}
+	if got := quotaKind("HTTP 429 from provider", ""); got != QuotaKindRateLimit {
+		t.Fatalf("HTTP status 429 = %q", got)
+	}
+	st := &streamState{sessions: []string{"ses-a", "ses-b"}, hasInput: true, inputSum: 10, hasOutput: true, outputSum: 4}
+	var out Result
+	fillUsage(&out, st, "op-a", false)
+	if !out.Usage.Incomplete || out.Usage.InputTokens != nil || out.Usage.OutputTokens != nil {
+		t.Fatalf("mixed-session totals were reported: %+v", out.Usage)
+	}
+	st = &streamState{sessions: []string{"ses-a"}, hasInput: true, inputSum: 10, hasOutput: true, outputSum: 4, contradictory: true}
+	out = Result{}
+	fillUsage(&out, st, "op-a", false)
+	if !out.Usage.Incomplete || out.Usage.InputTokens != nil || out.Usage.OutputTokens != nil {
+		t.Fatalf("contradictory totals were reported: %+v", out.Usage)
+	}
+}
+
 func intVal(t *testing.T, p *int64, what string) int64 {
 	t.Helper()
 	if p == nil {
@@ -156,6 +177,9 @@ func TestUsageBudget(t *testing.T) {
 		}
 		if res.Usage.CountedSteps != 2 {
 			t.Fatalf("dedup counted steps = %d, want 2", res.Usage.CountedSteps)
+		}
+		if len(res.StepUsage) != 2 || res.StepUsage[0].SessionID != "ses-budget-dedup-003" || res.StepUsage[0].PartID != "prt_s1" || res.StepUsage[1].PartID != "prt_s2" {
+			t.Fatalf("deduplicated per-part records = %+v", res.StepUsage)
 		}
 		if res.Usage.Scope != UsageScopePerStepSum || res.Usage.SessionID != "ses-budget-dedup-003" {
 			t.Fatalf("dedup scope/identity = %+v", res.Usage)
@@ -413,8 +437,11 @@ func TestUsageBudget(t *testing.T) {
 		if !out.Usage.Incomplete {
 			t.Fatalf("contradictory stream must be incomplete: %+v", out.Usage)
 		}
-		if got := intVal(t, out.Usage.InputTokens, "input"); got != 10 {
-			t.Fatalf("contradictory lower bound input = %d, want first sum 10", got)
+		if out.Usage.InputTokens != nil || out.Usage.OutputTokens != nil {
+			t.Fatalf("contradictory totals must be excluded: %+v", out.Usage)
+		}
+		if len(out.StepUsage) != 0 {
+			t.Fatalf("contradictory stream must suppress per-part records: %+v", out.StepUsage)
 		}
 		if out.Usage.CountedSteps != 1 {
 			t.Fatalf("contradictory counted = %d, want 1", out.Usage.CountedSteps)
@@ -456,6 +483,9 @@ func TestUsageBudget(t *testing.T) {
 		}
 		if res.Usage.Scope != "" || res.Usage.ObservationID != "" {
 			t.Fatalf("conflicting must not report scoped complete identity: %+v", res.Usage)
+		}
+		if len(res.StepUsage) != 0 {
+			t.Fatalf("conflicting stream exposed per-part usage: %+v", res.StepUsage)
 		}
 		// Malformed tail after valid usage: the valid lower bound is kept
 		// but coverage is incomplete.

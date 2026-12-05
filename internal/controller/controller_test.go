@@ -52,6 +52,58 @@ func TestActiveClocksRetainFractions(t *testing.T) {
 	}
 }
 
+func TestUsageBudgetDelayedQuotaStopsNextPaidStart(t *testing.T) {
+	f := setupSingle(t, `, "limits": {"review_cycles": 5, "reviewer_invocations": 20}`, nil, nil)
+	res := validateSingle(t, f)
+	w, err := state.CreateRunFromValidation(f.stateDir, res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	p := &planExecution{w: w, limits: approvalLimits(w.Snapshot())}
+	starts := 0
+	start := func() error { starts++; return nil }
+	snap := w.Snapshot()
+	snap.CurrentOperation = state.PaidIntent(1, state.OpReview, "alpha", state.RoleReviewer, 1000)
+	snap.Revision++
+	if err := w.Save(snap); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.guardStart(start); err != nil {
+		t.Fatalf("pre-observation paid start: %v", err)
+	}
+	// This represents a delayed structured quota observation applied after
+	// the first start. Work already in flight is allowed to settle, while any
+	// later paid admission must fail its start guard.
+	turn := &nativeTurn{started: true, session: "thread-1", quotaKnown: true,
+		quota: state.QuotaObservation{Role: state.RoleReviewer, Scope: "codex", Kind: "rate-limit", Detail: "delayed observation"}}
+	snap = w.Snapshot()
+	result := state.Result{Seq: 1, TaskID: "alpha", Native: snap.CurrentOperation.Native}
+	record := InvocationRecord{Seq: 1, Role: state.RoleReviewer, Phase: "review", Model: "review-model", DurationMs: 1}
+	if err := recordNativeUsage(&snap, &result, &record, *turn); err != nil {
+		t.Fatal(err)
+	}
+	// Close admissions from the controller-owned next snapshot before saving
+	// the delayed observation. The already-started process remains counted.
+	p.holdObservedNativeUsage(snap, state.RoleReviewer, "")
+	snap.Revision++
+	if err := w.Save(snap); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.guardStart(start); err == nil {
+		t.Fatal("post-observation paid start succeeded")
+	}
+	if starts != 1 {
+		t.Fatalf("paid starts = %d, want the one already in flight", starts)
+	}
+	if reason, blocked := state.ShouldBlockPaidTurn(w.Snapshot(), state.RoleReviewer, nil); !blocked || !strings.Contains(reason, "quota_exhausted") {
+		t.Fatalf("durable quota admission = %q, blocked=%t", reason, blocked)
+	}
+	if !strings.Contains(p.hold, "quota_exhausted") {
+		t.Fatalf("controller hold = %q", p.hold)
+	}
+}
+
 // TestSingleTaskLoop covers the MVP-06 first simulated single-task workflow.
 func TestSingleTaskLoop(t *testing.T) {
 	t.Run("budget expires before workspace subprocess startup", func(t *testing.T) {

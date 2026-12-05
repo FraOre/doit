@@ -33,6 +33,9 @@ func TestUsageBudget(t *testing.T) {
 		if err := RecordCumulative(&snap, 1, RoleDeveloper, "alpha", "develop", "sess-alpha-1", "provider/model", 1200, UsageCounters{Input: usagePtr(120), Output: usagePtr(25), Cached: usagePtr(40), Reasoning: usagePtr(7)}, false, false, true); err != nil {
 			t.Fatalf("record cumulative fresh: %v", err)
 		}
+		if err := SetUsageCursorMetadata(&snap, "sess-alpha-1", "native-thread-1", true); err != nil {
+			t.Fatalf("set verified cursor metadata: %v", err)
+		}
 		if err := RecordStep(&snap, 2, RoleReviewer, "alpha", "review", "sess-review-alpha", "step-1", "reviewer/model", 800, UsageCounters{Input: usagePtr(50), Output: usagePtr(60)}, false); err != nil {
 			t.Fatalf("record step: %v", err)
 		}
@@ -63,6 +66,9 @@ func TestUsageBudget(t *testing.T) {
 		cur, ok := loaded.UsageBaselines["sess-alpha-1"]
 		if !ok || cur.Input == nil || *cur.Input != 120 || cur.UpdatedSeq != 1 {
 			t.Fatalf("baseline cursor not preserved: %+v", loaded.UsageBaselines)
+		}
+		if cur.ThreadSessionID != "native-thread-1" || !cur.CursorVerified {
+			t.Fatalf("verified thread cursor metadata not preserved: %+v", cur)
 		}
 		if len(loaded.QuotaObservations) != 1 || loaded.QuotaObservations[0].Kind != "quota" {
 			t.Fatalf("quota not preserved: %+v", loaded.QuotaObservations)
@@ -122,6 +128,29 @@ func TestUsageBudget(t *testing.T) {
 		oldRaw, _ := json.Marshal(oldRes)
 		if _, err := parseResult(oldRaw); err != nil {
 			t.Fatalf("legacy result must remain readable: %v", err)
+		}
+		replayRes := Result{
+			Version: SnapshotVersion, Seq: 99, RunID: "ffffffffffffffffffffffffffffffff", Kind: OpDevelop,
+			TaskID: "alpha", Passed: true, Cleanup: CleanupConfirmed,
+			UsageSession: "session-99", UsageScope: "alpha", UsageObservationID: "obs-1",
+			UsageCounters: UsageCounters{Input: usagePtr(12), Output: usagePtr(3)}, UsageFresh: true,
+			UsageSnapshot: &UsageCursor{Session: "session-99", Role: RoleDeveloper, Scope: "alpha", Input: usagePtr(12), Output: usagePtr(3), UpdatedSeq: 99},
+			UsageSteps:    []UsageStep{{Session: "session-99", Part: "part-1", Counters: UsageCounters{Input: usagePtr(5), Output: usagePtr(1)}}},
+			QuotaKind:     "quota", UsageQuotaKnown: true, UsageQuotaScope: "alpha", UsageQuotaDetail: "daily limit",
+		}
+		if err := validateResult(replayRes); err != nil {
+			t.Fatalf("validate normalized replay result: %v", err)
+		}
+		replayRaw, err := json.Marshal(replayRes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		replayLoaded, err := parseResult(replayRaw)
+		if err != nil {
+			t.Fatalf("parse normalized replay result: %v", err)
+		}
+		if replayLoaded.UsageSession != replayRes.UsageSession || replayLoaded.UsageObservationID != replayRes.UsageObservationID || replayLoaded.UsageSnapshot == nil || replayLoaded.UsageSnapshot.UpdatedSeq != 99 || len(replayLoaded.UsageSteps) != 1 || !replayLoaded.UsageQuotaKnown || replayLoaded.UsageQuotaDetail != "daily limit" {
+			t.Fatalf("normalized usage replay evidence did not round-trip: %+v", replayLoaded)
 		}
 	})
 
@@ -697,8 +726,8 @@ func TestUsageBudget(t *testing.T) {
 		if tr3 == nil || tr3.Input == nil || *tr3.Input != 30 || tr3.Output == nil || *tr3.Output != 20 {
 			t.Fatalf("post-reuse beta delta want 30/20, got %+v", tr3)
 		}
-		if tr3.Incomplete || tr3.Unattributed {
-			t.Fatalf("post-reuse delta must be exact once the new baseline exists: %+v", tr3)
+		if !tr3.Incomplete || !tr3.Unattributed {
+			t.Fatalf("post-reuse delta must remain partial across the scope transition: %+v", tr3)
 		}
 		if err := w.Save(snap); err != nil {
 			t.Fatal(err)
@@ -845,11 +874,15 @@ func TestUsageBudget(t *testing.T) {
 		if err := RecordStep(&snap, 7, RoleDeveloper, "alpha", "develop", "sess-replay", "part-1", "m", 10, UsageCounters{Input: usagePtr(10), Output: usagePtr(5), Cached: usagePtr(2), Reasoning: usagePtr(1)}, false); err != nil {
 			t.Fatal(err)
 		}
-		if snap.Usage[RoleDeveloper] != before {
-			t.Fatalf("session step replay must not double-count: %+v vs %+v", snap.Usage[RoleDeveloper], before)
+		if snap.Usage[RoleDeveloper].InputTokens != before.InputTokens || snap.Usage[RoleDeveloper].OutputTokens != before.OutputTokens || snap.Usage[RoleDeveloper].CachedTokens != before.CachedTokens || snap.Usage[RoleDeveloper].ReasoningTokens != before.ReasoningTokens {
+			t.Fatalf("session step replay must not double-count tokens: %+v vs %+v", snap.Usage[RoleDeveloper], before)
 		}
-		if len(snap.TurnEvidence) != 1 {
-			t.Fatalf("session replay must not create a second turn: %+v", snap.TurnEvidence)
+		if len(snap.TurnEvidence) != 2 {
+			t.Fatalf("replay-only invocation must retain its turn evidence: %+v", snap.TurnEvidence)
+		}
+		replayTurn := findTurn(&snap, 7)
+		if replayTurn == nil || !replayTurn.Incomplete || !replayTurn.Unattributed || replayTurn.DurationMs != 10 || replayTurn.Input != nil {
+			t.Fatalf("replay-only turn must preserve timing and unknown coverage: %+v", replayTurn)
 		}
 		if len(snap.ObservedSteps) != 1 {
 			t.Fatalf("session replay must not grow observed steps: %+v", snap.ObservedSteps)
@@ -861,7 +894,7 @@ func TestUsageBudget(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if reloaded.Usage[RoleDeveloper] != before || len(reloaded.TurnEvidence) != 1 {
+		if reloaded.Usage[RoleDeveloper].InputTokens != before.InputTokens || reloaded.Usage[RoleDeveloper].OutputTokens != before.OutputTokens || reloaded.Usage[RoleDeveloper].CachedTokens != before.CachedTokens || reloaded.Usage[RoleDeveloper].ReasoningTokens != before.ReasoningTokens || len(reloaded.TurnEvidence) != 2 || findTurn(&reloaded, 7) == nil {
 			t.Fatalf("replay idempotency must survive reload: %+v", reloaded.Usage[RoleDeveloper])
 		}
 		// A distinct part under the new sequence still counts once.
@@ -876,6 +909,103 @@ func TestUsageBudget(t *testing.T) {
 		}
 		if err := w.Save(snap); err != nil {
 			t.Fatal(err)
+		}
+	})
+
+	t.Run("scope-transition-high-water-survives-reload", func(t *testing.T) {
+		root, err := CanonicalRoot(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, err := CreateRun(root, testApproval(t, root))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		for _, obs := range []struct {
+			seq   uint64
+			scope string
+			n     int64
+		}{{1, "alpha", 100}, {2, "beta", 50}} {
+			snap := w.Snapshot()
+			snap.Revision++
+			if err := RecordCumulative(&snap, obs.seq, RoleDeveloper, obs.scope, "develop", "scope-session", "m", 10, UsageCounters{Input: usagePtr(obs.n), Output: usagePtr(obs.n)}, false, false, obs.seq == 1); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Save(snap); err != nil {
+				t.Fatal(err)
+			}
+		}
+		loaded, err := Load(root, w.RunID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := loaded.UsageBaselines["scope-session"].Input; got == nil || *got != 100 {
+			t.Fatalf("scope transition lowered high-water: %+v", loaded.UsageBaselines["scope-session"])
+		}
+		snap := w.Snapshot()
+		snap.Revision++
+		if err := RecordCumulative(&snap, 3, RoleDeveloper, "beta", "develop", "scope-session", "m", 10, UsageCounters{Input: usagePtr(120), Output: usagePtr(120)}, false, false, false); err != nil {
+			t.Fatal(err)
+		}
+		if got := snap.Usage[RoleDeveloper].InputTokens; got != 120 {
+			t.Fatalf("scope transition double-counted: got %d want 120", got)
+		}
+		if tr := findTurn(&snap, 3); tr == nil || tr.Input == nil || *tr.Input != 20 || !tr.Incomplete {
+			t.Fatalf("post-transition delta should remain partial: %+v", tr)
+		}
+		if err := w.Save(snap); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(root, w.RunID()); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("interruption-attribution-survives-regression", func(t *testing.T) {
+		root, err := CanonicalRoot(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, err := CreateRun(root, testApproval(t, root))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		observations := []struct {
+			seq         uint64
+			n           int64
+			interrupted bool
+		}{{1, 100, false}, {2, 80, true}, {3, 90, false}, {4, 130, false}}
+		for _, obs := range observations {
+			snap := w.Snapshot()
+			snap.Revision++
+			if err := RecordCumulative(&snap, obs.seq, RoleDeveloper, "alpha", "develop", "interrupt-session", "m", 10, UsageCounters{Input: usagePtr(obs.n), Output: usagePtr(obs.n)}, false, obs.interrupted, obs.seq == 1); err != nil {
+				t.Fatal(err)
+			}
+			if obs.seq == 2 {
+				if err := SetUsageInterruption(&snap, obs.seq, "interrupt-session", "alpha", "agent-timeout", "operation timed out"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := w.Save(snap); err != nil {
+				t.Fatal(err)
+			}
+		}
+		loaded, err := Load(root, w.RunID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, seq := range []uint64{3, 4} {
+			if tr := findTurn(&loaded, seq); tr == nil || !tr.Unattributed {
+				t.Fatalf("turn %d lost interruption attribution: %+v", seq, tr)
+			}
+		}
+		if tr := findTurn(&loaded, 2); tr == nil || tr.InterruptionTask != "alpha" || tr.InterruptionKind != "agent-timeout" || tr.InterruptionReason != "operation timed out" {
+			t.Fatalf("interruption source not durable: %+v", tr)
+		}
+		if cur := loaded.UsageBaselines["interrupt-session"]; cur.Unattributed {
+			t.Fatalf("attribution should clear after high-water advances: %+v", cur)
 		}
 	})
 

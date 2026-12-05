@@ -62,7 +62,7 @@ func runReviewTurn(ctx context.Context, a *runReviewArgs) (*runReviewOut, error)
 	if reason := reviewCapacity(snap, lim, a.taskID, 1); reason != "" {
 		return &runReviewOut{verdict: "blocked", blockReason: reason}, nil
 	}
-	if reason := usageHold(snap.Usage[state.RoleReviewer], lim.ReviewerTokens); reason != "" {
+	if reason := paidUsageHold(snap, state.RoleReviewer, lim.ReviewerTokens); reason != "" {
 		return &runReviewOut{pauseReason: "reviewer " + reason}, nil
 	}
 	if a.clocks.remainingTask(lim) <= 0 || a.clocks.remainingRun(lim) <= 0 {

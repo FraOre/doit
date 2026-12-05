@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/FraOre/doit/internal/codex"
 	"github.com/FraOre/doit/internal/state"
 	"github.com/FraOre/doit/internal/validate"
 )
@@ -426,5 +427,138 @@ func TestNativeSessionObserverFailure(t *testing.T) {
 	}
 	if err := writer.CheckLaunchAllowed(); !errors.Is(err, state.ErrFenced) {
 		t.Fatalf("later launches are not fenced: %v", err)
+	}
+}
+
+func TestUsageBudgetVerifiedCodexResumeCursor(t *testing.T) {
+	f := setupSingle(t, `, "limits": {"review_cycles": 5, "reviewer_invocations": 20}`, []validate.Gate{{Name: "tests", Argv: []string{"gate"}, Cwd: "."}}, nil)
+	res := validateSingle(t, f)
+	w, err := state.CreateRunFromValidation(f.stateDir, res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	input, output := int64(100), int64(20)
+	turn := nativeTurn{session: "thread-1", started: true, codexUsage: &codex.Usage{
+		SessionID: "thread-1", Scope: codex.UsageScopeCumulativeDelta,
+		InputTokens: &input, OutputTokens: &output,
+	}, codexSnapshot: &codex.Usage{SessionID: "thread-1", Scope: codex.UsageScopeCumulativeSnapshot, InputTokens: &input, OutputTokens: &output}}
+	result := state.Result{Seq: 1, TaskID: "alpha", Native: &state.NativeSession{}}
+	record := InvocationRecord{Seq: 1, Role: state.RoleReviewer, Phase: "review", Model: "review-model", DurationMs: 1}
+	snap := w.Snapshot()
+	if err := recordNativeUsage(&snap, &result, &record, turn); err != nil {
+		t.Fatal(err)
+	}
+	snap.Revision++
+	if err := w.Save(snap); err != nil {
+		t.Fatal(err)
+	}
+	baseline := verifiedCodexBaseline(w.Snapshot(), "thread-1")
+	if baseline == nil || baseline.Scope != codex.UsageScopeCumulativeSnapshot || baseline.SessionID != "thread-1" || *baseline.InputTokens != input {
+		t.Fatalf("verified baseline = %+v", baseline)
+	}
+	changed := w.Snapshot()
+	cursor := changed.UsageBaselines["thread-1"]
+	cursor.CursorVerified = false
+	changed.UsageBaselines["thread-1"] = cursor
+	if got := verifiedCodexBaseline(changed, "thread-1"); got != nil {
+		t.Fatalf("unverified baseline was passed to Codex: %+v", got)
+	}
+	interrupted := nativeTurn{session: "thread-1", started: true, uncertain: true, cleanupDetail: "process was interrupted",
+		codexUsage: &codex.Usage{SessionID: "thread-1", Scope: codex.UsageScopeCumulativeDelta, Incomplete: true}}
+	result = state.Result{Seq: 2, TaskID: "alpha", Native: &state.NativeSession{ResumeID: "thread-1"}, Cleanup: state.CleanupUncertain, CleanupDetail: "process was interrupted"}
+	record.Seq = 2
+	snap = w.Snapshot()
+	if err := recordNativeUsage(&snap, &result, &record, interrupted); err != nil {
+		t.Fatal(err)
+	}
+	snap.Revision++
+	if err := w.Save(snap); err != nil {
+		t.Fatal(err)
+	}
+	if cursor := w.Snapshot().UsageBaselines["thread-1"]; !cursor.Unattributed {
+		t.Fatalf("interrupted cursor was not tainted: %+v", cursor)
+	}
+	nextInput, nextOutput := int64(130), int64(30)
+	resumed := nativeTurn{session: "thread-1", started: true, codexUsage: &codex.Usage{SessionID: "thread-1", Scope: codex.UsageScopeCumulativeDelta},
+		codexSnapshot: &codex.Usage{SessionID: "thread-1", Scope: codex.UsageScopeCumulativeSnapshot, InputTokens: &nextInput, OutputTokens: &nextOutput}}
+	result = state.Result{Seq: 3, TaskID: "alpha", Native: &state.NativeSession{ResumeID: "thread-1"}}
+	record.Seq = 3
+	snap = w.Snapshot()
+	if err := recordNativeUsage(&snap, &result, &record, resumed); err != nil {
+		t.Fatal(err)
+	}
+	if usage := snap.Usage[state.RoleReviewer]; usage.InputTokens != 130 || usage.OutputTokens != 30 || usage.Invocations != 3 {
+		t.Fatalf("cumulative resume usage = %+v", usage)
+	}
+	if turn := snap.TurnEvidence[2]; turn.Input == nil || *turn.Input != 30 || !turn.Incomplete || !turn.Unattributed {
+		t.Fatalf("resumed delta did not retain the interrupted gap: %+v", turn)
+	}
+}
+
+func TestUsageBudgetReplaysDurableResultBeforeSnapshotOnce(t *testing.T) {
+	f := setupSingle(t, `, "limits": {"review_cycles": 5, "reviewer_invocations": 20}`, []validate.Gate{{Name: "tests", Argv: []string{"gate"}, Cwd: "."}}, nil)
+	res := validateSingle(t, f)
+	w, err := state.CreateRunFromValidation(f.stateDir, res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	input, output := int64(100), int64(20)
+	snap := w.Snapshot()
+	op := state.PaidReviewIntent(1, "alpha", 1000)
+	snap.Reservations.ReviewerInvocations++
+	snap.Reservations.ReviewCycles["alpha"]++
+	snap.CurrentOperation = op
+	snap.Revision++
+	if err := w.Save(snap); err != nil {
+		t.Fatal(err)
+	}
+	result := state.Result{Version: state.SnapshotVersion, Seq: 1, RunID: w.RunID(), Kind: state.OpReview, TaskID: "alpha",
+		Phase: "review", Model: "review-model", DurationMs: 25, Cleanup: state.CleanupConfirmed, PID: 123, PGID: 123,
+		UsageSession: "thread-replay", UsageScope: codex.UsageScopeCumulativeSnapshot, UsageFresh: true,
+		UsageCounters: state.UsageCounters{Input: &input, Output: &output},
+		UsageSnapshot: &state.UsageCursor{Session: "thread-replay", Role: state.RoleReviewer, Scope: codex.UsageScopeCumulativeSnapshot,
+			Input: &input, Output: &output, UpdatedSeq: 1}}
+	if err := w.StoreResult(result); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := state.LoadResult(f.stateDir, w.RunID(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a crash after the immutable result artifact is durable but
+	// before the snapshot ledger and result reference are saved.
+	snap = w.Snapshot()
+	if len(snap.Usage) != 0 || snap.ReferencesResult(1) {
+		t.Fatalf("test setup already persisted result state: %+v", snap)
+	}
+	if err := recordRecoveredObservation(&snap, op, loaded); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordRecoveredObservation(&snap, op, loaded); err != nil {
+		t.Fatal(err)
+	}
+	if usage := snap.Usage[state.RoleReviewer]; usage.InputTokens != 100 || usage.OutputTokens != 20 || usage.Invocations != 1 {
+		t.Fatalf("replayed usage = %+v", usage)
+	}
+	if cursor := snap.UsageBaselines["thread-replay"]; !cursor.CursorVerified || cursor.UpdatedSeq != 1 {
+		t.Fatalf("replayed cursor = %+v", cursor)
+	}
+}
+
+func TestUsageBudgetRecoveryTaintsVerifiedCursorWithoutResult(t *testing.T) {
+	snap := state.Snapshot{
+		Usage: map[string]state.RoleUsage{state.RoleReviewer: {}},
+		UsageBaselines: map[string]state.UsageCursor{"thread-gap": {
+			Session: "thread-gap", ThreadSessionID: "thread-gap", CursorVerified: true,
+			Role: state.RoleReviewer, Scope: codex.UsageScopeCumulativeSnapshot, UpdatedSeq: 1,
+		}},
+	}
+	op := &state.Operation{Seq: 2, Paid: true, Role: state.RoleReviewer, TaskID: "alpha", Native: &state.NativeSession{ResumeID: "thread-gap"}, InFlightAllowanceMs: 1000}
+	recordRecoveryDebit(&snap, []*state.Operation{op})
+	cursor := snap.UsageBaselines["thread-gap"]
+	if !cursor.Unattributed || cursor.InterruptionTask != "alpha" || cursor.InterruptionKind != "process" {
+		t.Fatalf("recovery left the prior cursor clean: %+v", cursor)
 	}
 }

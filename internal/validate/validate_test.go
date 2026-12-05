@@ -12,6 +12,40 @@ import (
 	"testing"
 )
 
+func TestExecutionWarningsUseEffectiveLimits(t *testing.T) {
+	got := executionWarnings(defaultLimits())
+	if len(got) != 1 || !strings.Contains(got[0], "review_cycles (2)") || !strings.Contains(got[0], "4 needed") {
+		t.Fatalf("default limits warning = %v", got)
+	}
+	limits := defaultLimits()
+	limits.DevelopmentAttempts = 2
+	limits.TechnicalLeadCorrections = 1
+	limits.ReviewCycles = 2
+	limits.ReviewerInvocations = 8
+	got = executionWarnings(limits)
+	if len(got) != 1 || !strings.Contains(got[0], "3 needed") {
+		t.Fatalf("dogfood review threshold warning = %v", got)
+	}
+	limits.DevelopmentAttempts = 1
+	limits.ReviewCycles = 3
+	limits.ReviewerInvocations = 3
+	if got := executionWarnings(limits); len(got) != 0 {
+		t.Fatalf("feasible equal review/reviewer edge warned: %v", got)
+	}
+	limits.DevelopmentAttempts = 2
+	limits.ReviewCycles = 3
+	limits.TechnicalLeadCorrections = 2
+	limits.ReviewerInvocations = 3
+	got = executionWarnings(limits)
+	if len(got) != 1 || !strings.Contains(got[0], "reviewer_invocations (3)") || !strings.Contains(got[0], "4 needed") {
+		t.Fatalf("global reviewer cap warning = %v", got)
+	}
+	limits.ReviewerInvocations = 4
+	if got := executionWarnings(limits); len(got) != 0 {
+		t.Fatalf("sufficient limits warned: %v", got)
+	}
+}
+
 func runGitTest(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", args...)

@@ -178,6 +178,9 @@ func TestValidateCLI(t *testing.T) {
 		if !strings.Contains(out, head) {
 			t.Fatalf("base %q not in output %q", head, out)
 		}
+		if !strings.Contains(out, "warning: review_cycles") {
+			t.Fatalf("human output missing limit warning: %q", out)
+		}
 	})
 
 	t.Run("json mode reproducible", func(t *testing.T) {
@@ -202,6 +205,10 @@ func TestValidateCLI(t *testing.T) {
 		}
 		if got["base_commit"] != head {
 			t.Fatalf("base %v != %s", got["base_commit"], head)
+		}
+		warnings, ok := got["warnings"].([]any)
+		if !ok || len(warnings) != 1 || !strings.Contains(warnings[0].(string), "review_cycles") {
+			t.Fatalf("JSON warnings = %#v", got["warnings"])
 		}
 		order := got["task_order"].([]any)
 		if len(order) != 2 || order[0] != "alpha" || order[1] != "beta" {

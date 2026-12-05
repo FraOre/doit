@@ -43,6 +43,9 @@ import (
 // and timing for later strategy comparison with bounded durable state.
 
 const (
+	// MaxResultUsageSteps bounds step observations retained in one immutable
+	// result artifact. Callers must mark usage incomplete when trimming beyond it.
+	MaxResultUsageSteps  = 2048
 	maxUsageScopes       = 1024
 	maxUsageCursors      = 1024
 	maxTurnRecords       = 4096
@@ -58,10 +61,18 @@ const (
 // UsageCounters holds provider-neutral token counters. Nil means the
 // measurement was missing and is recorded explicitly as unknown.
 type UsageCounters struct {
-	Input     *int64
-	Output    *int64
-	Cached    *int64
-	Reasoning *int64
+	Input     *int64 `json:"input,omitempty"`
+	Output    *int64 `json:"output,omitempty"`
+	Cached    *int64 `json:"cached,omitempty"`
+	Reasoning *int64 `json:"reasoning,omitempty"`
+}
+
+// UsageStep is a normalized per-step usage observation retained in a durable
+// operation result for idempotent recovery.
+type UsageStep struct {
+	Session  string        `json:"session"`
+	Part     string        `json:"part"`
+	Counters UsageCounters `json:"counters"`
 }
 
 // UsageCursor is the durable baseline for one cumulative session. It stores
@@ -83,6 +94,11 @@ type UsageCursor struct {
 	Incomplete             bool   `json:"incomplete,omitempty"`
 	Unattributed           bool   `json:"unattributed,omitempty"`
 	SupplementalIncomplete bool   `json:"supplemental_incomplete,omitempty"`
+	ThreadSessionID        string `json:"thread_session_id,omitempty"`
+	CursorVerified         bool   `json:"cursor_verified,omitempty"`
+	InterruptionTask       string `json:"interruption_task,omitempty"`
+	InterruptionKind       string `json:"interruption_kind,omitempty"`
+	InterruptionReason     string `json:"interruption_reason,omitempty"`
 	UpdatedSeq             uint64 `json:"updated_seq"`
 }
 
@@ -107,6 +123,9 @@ type TurnRecord struct {
 	Unattributed           bool   `json:"unattributed,omitempty"`
 	SupplementalIncomplete bool   `json:"supplemental_incomplete,omitempty"`
 	DurationMs             int64  `json:"duration_ms"`
+	InterruptionTask       string `json:"interruption_task,omitempty"`
+	InterruptionKind       string `json:"interruption_kind,omitempty"`
+	InterruptionReason     string `json:"interruption_reason,omitempty"`
 }
 
 // QuotaObservation is a bounded provider quota signal. Delayed signals are
@@ -213,6 +232,89 @@ func validateUsageCounters(c UsageCounters) error {
 	return nil
 }
 
+func validateResultUsage(r Result) error {
+	if r.UsageSession != "" {
+		if err := validateUsageSession(r.UsageSession); err != nil {
+			return err
+		}
+	}
+	if r.UsageScope != "" {
+		if err := validateUsageScope(r.UsageScope); err != nil {
+			return err
+		}
+		if r.UsageSession == "" {
+			return fmt.Errorf("state: usage scope requires a usage session")
+		}
+	}
+	if r.UsageObservationID != "" {
+		if err := validateUsageStepID(r.UsageObservationID); err != nil {
+			return err
+		}
+		if r.UsageSession == "" {
+			return fmt.Errorf("state: usage observation ID requires a usage session")
+		}
+	}
+	if err := validateUsageCounters(r.UsageCounters); err != nil {
+		return err
+	}
+	if r.UsageFresh && r.UsageSession == "" {
+		return fmt.Errorf("state: fresh usage requires a usage session")
+	}
+	if r.UsageUnattributed && !r.UsageIncomplete {
+		return fmt.Errorf("state: unattributed usage must be incomplete")
+	}
+	if r.UsageSnapshot != nil {
+		if err := validateUsageCursor(*r.UsageSnapshot); err != nil {
+			return err
+		}
+		if r.UsageSession == "" || r.UsageSnapshot.Session != r.UsageSession {
+			return fmt.Errorf("state: usage snapshot session does not match usage session")
+		}
+		if r.UsageScope != "" && r.UsageSnapshot.Scope != r.UsageScope {
+			return fmt.Errorf("state: usage snapshot scope does not match usage scope")
+		}
+		if r.UsageSnapshot.UpdatedSeq != r.Seq {
+			return fmt.Errorf("state: usage snapshot sequence does not match result")
+		}
+	}
+	if len(r.UsageSteps) > MaxResultUsageSteps {
+		return fmt.Errorf("state: result usage steps exceed %d entries", MaxResultUsageSteps)
+	}
+	seen := map[string]bool{}
+	for _, step := range r.UsageSteps {
+		if err := validateUsageSession(step.Session); err != nil {
+			return err
+		}
+		if err := validateUsageStepID(step.Part); err != nil {
+			return err
+		}
+		if err := validateUsageCounters(step.Counters); err != nil {
+			return err
+		}
+		key := step.Session + ":" + step.Part
+		if seen[key] {
+			return fmt.Errorf("state: duplicate result usage step %q", key)
+		}
+		seen[key] = true
+	}
+	if r.UsageQuotaKnown {
+		if r.QuotaKind == "" {
+			return fmt.Errorf("state: known usage quota requires a quota kind")
+		}
+		if r.UsageQuotaScope != "" {
+			if err := validateUsageScope(r.UsageQuotaScope); err != nil {
+				return err
+			}
+		}
+		if err := checkText(r.UsageQuotaDetail, "usage quota detail", maxQuotaDetail); err != nil {
+			return err
+		}
+	} else if r.UsageQuotaScope != "" || r.UsageQuotaDetail != "" {
+		return fmt.Errorf("state: usage quota details require a known quota observation")
+	}
+	return nil
+}
+
 func validateUsageCursor(c UsageCursor) error {
 	if err := validateUsageSession(c.Session); err != nil {
 		return err
@@ -230,6 +332,14 @@ func validateUsageCursor(c UsageCursor) error {
 	}
 	if c.UpdatedSeq == 0 {
 		return fmt.Errorf("state: usage baseline sequence must be positive")
+	}
+	if c.ThreadSessionID != "" {
+		if err := validateUsageSession(c.ThreadSessionID); err != nil {
+			return err
+		}
+	}
+	if err := validateInterruptionFields(c.InterruptionTask, c.InterruptionKind, c.InterruptionReason); err != nil {
+		return err
 	}
 	return nil
 }
@@ -261,6 +371,76 @@ func validateTurnRecord(r TurnRecord) error {
 	if r.DurationMs < 0 || r.DurationMs > maxTimeoutMs {
 		return fmt.Errorf("state: turn evidence duration is out of range")
 	}
+	if err := validateInterruptionFields(r.InterruptionTask, r.InterruptionKind, r.InterruptionReason); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateInterruptionFields(task, kind, reason string) error {
+	if task != "" {
+		if err := validateUsageScope(task); err != nil {
+			return err
+		}
+	}
+	for name, value := range map[string]string{"interruption kind": kind, "interruption reason": reason} {
+		if err := checkText(value, name, maxResultDetail); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SetUsageCursorMetadata persists exact native session identity and
+// verification status alongside an existing cumulative cursor.
+func SetUsageCursorMetadata(snap *Snapshot, session, threadSessionID string, verified bool) error {
+	if snap == nil {
+		return fmt.Errorf("state: snapshot is required")
+	}
+	if err := validateUsageSession(session); err != nil {
+		return err
+	}
+	if err := validateUsageSession(threadSessionID); err != nil {
+		return err
+	}
+	cursor, ok := snap.UsageBaselines[session]
+	if !ok {
+		return fmt.Errorf("state: usage cursor %q does not exist", session)
+	}
+	cursor.ThreadSessionID, cursor.CursorVerified = threadSessionID, verified
+	snap.UsageBaselines[session] = cursor
+	return nil
+}
+
+// SetUsageInterruption associates an incomplete turn with its interruption
+// source and retains that attribution on the session cursor while its
+// counters remain below their prior high-water baseline.
+func SetUsageInterruption(snap *Snapshot, seq uint64, session, task, kind, reason string) error {
+	if snap == nil {
+		return fmt.Errorf("state: snapshot is required")
+	}
+	if err := validateUsageSession(session); err != nil {
+		return err
+	}
+	if err := validateInterruptionFields(task, kind, reason); err != nil {
+		return err
+	}
+	turn := findTurn(snap, seq)
+	if turn == nil {
+		return fmt.Errorf("state: turn evidence %d does not exist", seq)
+	}
+	if !turn.Incomplete {
+		return fmt.Errorf("state: interruption attribution requires incomplete usage")
+	}
+	cursor, ok := snap.UsageBaselines[session]
+	if !ok {
+		return fmt.Errorf("state: usage cursor %q does not exist", session)
+	}
+	turn.Unattributed = true
+	turn.InterruptionTask, turn.InterruptionKind, turn.InterruptionReason = task, kind, reason
+	cursor.Unattributed = true
+	cursor.InterruptionTask, cursor.InterruptionKind, cursor.InterruptionReason = task, kind, reason
+	snap.UsageBaselines[session] = cursor
 	return nil
 }
 
@@ -669,6 +849,7 @@ func RecordCumulative(snap *Snapshot, seq uint64, role, scope, phase, session, m
 	}
 	cursor, hasBaseline := snap.UsageBaselines[session]
 	comparable := hasBaseline && cursor.Role == role && cursor.Scope == scope
+	scopeTransition := hasBaseline && cursor.Role == role && cursor.Scope != scope
 	var baselineCounters UsageCounters
 	var baselineIncomplete, baselineUnattributed, baselineSupplementalIncomplete bool
 	if comparable {
@@ -744,7 +925,7 @@ func RecordCumulative(snap *Snapshot, seq uint64, role, scope, phase, session, m
 			(observed.Input != nil && baselineCounters.Input != nil && *observed.Input < *baselineCounters.Input) ||
 			(observed.Output != nil && baselineCounters.Output != nil && *observed.Output < *baselineCounters.Output)
 		next.Incomplete = observedIncomplete || observedUnattributed || chargeableGap
-		next.Unattributed = observedUnattributed
+		next.Unattributed = observedUnattributed || (chargeableGap && cursor.Unattributed)
 		supplementalGap := (observed.Cached == nil && baselineCounters.Cached != nil) ||
 			(observed.Reasoning == nil && baselineCounters.Reasoning != nil) ||
 			(observed.Cached != nil && baselineCounters.Cached != nil && *observed.Cached < *baselineCounters.Cached) ||
@@ -752,17 +933,32 @@ func RecordCumulative(snap *Snapshot, seq uint64, role, scope, phase, session, m
 		next.SupplementalIncomplete = supplementalGap
 	} else {
 		next.Input, next.Output, next.Cached, next.Reasoning = observed.Input, observed.Output, observed.Cached, observed.Reasoning
+		if scopeTransition {
+			// A scope transition is not comparable, but counters still belong
+			// to this cumulative session. Keep the high-water mark to prevent
+			// charging tokens again when a new scope starts below it.
+			next.Input = maxPtr(cursor.Input, observed.Input)
+			next.Output = maxPtr(cursor.Output, observed.Output)
+			next.Cached = maxPtr(cursor.Cached, observed.Cached)
+			next.Reasoning = maxPtr(cursor.Reasoning, observed.Reasoning)
+			next.Incomplete, next.Unattributed, next.SupplementalIncomplete = true, true, true
+			next.ThreadSessionID, next.CursorVerified = cursor.ThreadSessionID, cursor.CursorVerified
+			next.InterruptionTask, next.InterruptionKind, next.InterruptionReason = cursor.InterruptionTask, cursor.InterruptionKind, cursor.InterruptionReason
+		}
 		// A fresh or resumed first observation establishes the cursor from
 		// the observed flags; a missing chargeable counter on the first
 		// observation still leaves an incomplete cursor so the gap is
 		// honest. Supplemental absence on a first observation is not a
 		// gap: there is no prior supplemental expectation.
 		next.Incomplete = observedIncomplete || observedUnattributed || observed.Input == nil || observed.Output == nil
+		if scopeTransition {
+			next.Incomplete = true
+		}
 		// A resume without a comparable cursor already recorded unknown
 		// with unattributed totals; the new cursor itself carries only the
 		// observed interruption flags so the next delta can be exact.
 		// Preserve explicit unattributed observations.
-		if !fresh && !observedUnattributed {
+		if !fresh && !observedUnattributed && !scopeTransition {
 			// Resumed baseline established: keep cursor unattributed only
 			// if the observation itself was unattributed. Totals already
 			// retain the unattributed history.
@@ -773,7 +969,7 @@ func RecordCumulative(snap *Snapshot, seq uint64, role, scope, phase, session, m
 			if !observedIncomplete && observed.Input != nil && observed.Output != nil {
 				next.Incomplete = false
 			}
-		} else {
+		} else if !scopeTransition {
 			next.Unattributed = observedUnattributed
 		}
 		next.SupplementalIncomplete = false
@@ -797,6 +993,12 @@ func RecordCumulative(snap *Snapshot, seq uint64, role, scope, phase, session, m
 	}
 	if err := validateUsageCursor(next); err != nil {
 		return err
+	}
+	if hasBaseline && cursor.Role == role {
+		next.ThreadSessionID, next.CursorVerified = cursor.ThreadSessionID, cursor.CursorVerified
+		if next.Unattributed {
+			next.InterruptionTask, next.InterruptionKind, next.InterruptionReason = cursor.InterruptionTask, cursor.InterruptionKind, cursor.InterruptionReason
+		}
 	}
 	snap.UsageBaselines[session] = next
 	rec := TurnRecord{
@@ -856,13 +1058,14 @@ func RecordStep(snap *Snapshot, seq uint64, role, scope, phase, session, stepID,
 	ensureUsageMaps(snap)
 	key := session + ":" + stepID
 	legacyKey := fmt.Sprintf("%d:%s", seq, stepID)
-	if snap.ObservedSteps[key] || snap.ObservedSteps[legacyKey] {
-		return nil
-	}
-	if len(snap.ObservedSteps) >= maxObservedSteps {
+	replayed := snap.ObservedSteps[key] || snap.ObservedSteps[legacyKey]
+	if !replayed && len(snap.ObservedSteps) >= maxObservedSteps {
 		return fmt.Errorf("state: observed steps exceed %d entries", maxObservedSteps)
 	}
 	existing := findTurn(snap, seq)
+	if replayed && existing != nil {
+		return nil
+	}
 	isNewInvocation := existing == nil
 	if existing != nil && (existing.Role != role || existing.Scope != scope || existing.Phase != phase) {
 		return fmt.Errorf("state: turn evidence %d binding must not change", seq)
@@ -876,16 +1079,22 @@ func RecordStep(snap *Snapshot, seq uint64, role, scope, phase, session, stepID,
 	if isNewInvocation && len(snap.TurnEvidence) >= maxTurnRecords {
 		return fmt.Errorf("state: turn evidence exceeds %d entries", maxTurnRecords)
 	}
-	stepIncomplete := deltaIncomplete || delta.Input == nil || delta.Output == nil
-	if err := addDelta(snap, role, scope, delta, isNewInvocation, stepIncomplete, false, false); err != nil {
+	stepIncomplete := deltaIncomplete || delta.Input == nil || delta.Output == nil || replayed
+	accountedDelta := delta
+	if replayed {
+		accountedDelta = UsageCounters{}
+	}
+	if err := addDelta(snap, role, scope, accountedDelta, isNewInvocation, stepIncomplete, replayed, false); err != nil {
 		return err
 	}
-	snap.ObservedSteps[key] = true
+	if !replayed {
+		snap.ObservedSteps[key] = true
+	}
 	if isNewInvocation {
 		rec := TurnRecord{
 			Seq: seq, OpID: FormatOpID(seq), Role: role, Scope: scope, Phase: phase, Model: model,
-			Input: delta.Input, Output: delta.Output, Cached: delta.Cached, Reasoning: delta.Reasoning,
-			Incomplete: stepIncomplete, DurationMs: durationMs,
+			Input: accountedDelta.Input, Output: accountedDelta.Output, Cached: accountedDelta.Cached, Reasoning: accountedDelta.Reasoning,
+			Incomplete: stepIncomplete, Unattributed: replayed, DurationMs: durationMs,
 		}
 		if err := validateTurnRecord(rec); err != nil {
 			return err
@@ -1066,7 +1275,7 @@ func QuotaBlocked(snap Snapshot, role string) (string, bool) {
 			continue
 		}
 		switch q.Kind {
-		case "quota", "provider":
+		case "quota", "provider", "rate-limit":
 			return "quota_exhausted: provider quota observed", true
 		}
 	}

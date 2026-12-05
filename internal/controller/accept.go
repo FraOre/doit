@@ -308,7 +308,7 @@ func (p *planExecution) leadCorrection(id string, task *scheduledTask) error {
 	if reason := reviewCapacity(snap, p.limits, id, 2); reason != "" {
 		return p.block(id, reason)
 	}
-	if reason := usageHold(snap.Usage[state.RoleReviewer], p.limits.ReviewerTokens); reason != "" {
+	if reason := paidUsageHold(snap, state.RoleReviewer, p.limits.ReviewerTokens); reason != "" {
 		p.hold = "reviewer " + reason
 		return nil
 	}

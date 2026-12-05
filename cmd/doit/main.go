@@ -436,6 +436,9 @@ func runValidate(globalStateDir string, args []string, stdout, stderr io.Writer)
 			"base_commit":     res.BaseCommit,
 			"task_order":      res.TaskOrder,
 		}
+		if len(res.Warnings) > 0 {
+			obj["warnings"] = res.Warnings
+		}
 		var buf bytes.Buffer
 		enc := json.NewEncoder(&buf)
 		enc.SetEscapeHTML(false)
@@ -451,6 +454,9 @@ func runValidate(globalStateDir string, args []string, stdout, stderr io.Writer)
 	fmt.Fprintf(stdout, "config_sha256: %s\n", res.ConfigSHA256)
 	fmt.Fprintf(stdout, "base_commit: %s\n", res.BaseCommit)
 	fmt.Fprintf(stdout, "task_order: %s\n", strings.Join(res.TaskOrder, ","))
+	for _, warning := range res.Warnings {
+		fmt.Fprintf(stdout, "warning: %s\n", warning)
+	}
 	fmt.Fprintf(stdout, "repo_root: %s\n", res.RepoRoot)
 	fmt.Fprintf(stdout, "config_path: %s\n", res.ConfigPath)
 	fmt.Fprintf(stdout, "state_root: %s\n", res.StateRoot)
@@ -944,7 +950,13 @@ func runStatus(globalStateDir string, args []string, stdout, stderr io.Writer) i
 			"version": 1, "run_id": snap.RunID, "status": displayStatus,
 			"reason_code": statusValue(reasonCode), "approved_commit": statusValue(verifiedTip),
 			"active_tasks": projection.ActiveTasks, "tasks": projection.Tasks,
-			"as_of": asOf.Format(time.RFC3339Nano),
+			"usage":                   projection.Usage,
+			"usage_scope_count":       projection.UsageScopeCount,
+			"usage_baseline_count":    projection.UsageBaselineCount,
+			"turn_evidence_count":     projection.TurnEvidenceCount,
+			"quota_observation_count": projection.QuotaObservationCount,
+			"quota_hold":              projection.QuotaHold,
+			"as_of":                   asOf.Format(time.RFC3339Nano),
 		}
 		var buf bytes.Buffer
 		enc := json.NewEncoder(&buf)
@@ -963,6 +975,21 @@ func runStatus(globalStateDir string, args []string, stdout, stderr io.Writer) i
 	}
 	if reasonCode != "" {
 		fmt.Fprintf(stdout, "reason_code: %s\n", reasonCode)
+	}
+	fmt.Fprintf(stdout, "usage: scopes=%d baselines=%d turns=%d quota_observations=%d quota_hold=%t\n",
+		projection.UsageScopeCount, projection.UsageBaselineCount, projection.TurnEvidenceCount,
+		projection.QuotaObservationCount, projection.QuotaHold)
+	for _, role := range []string{state.RoleDeveloper, state.RoleReviewer} {
+		usage, ok := projection.Usage[role]
+		if !ok {
+			continue
+		}
+		coverage := "complete"
+		if usage.Incomplete {
+			coverage = "partial_or_unknown"
+		}
+		fmt.Fprintf(stdout, "usage %s: input=%d output=%d unknown=%d coverage=%s\n",
+			role, usage.InputTokens, usage.OutputTokens, usage.Unknown, coverage)
 	}
 	for _, task := range projection.Tasks {
 		line := "task " + task.ID + ": " + task.Phase

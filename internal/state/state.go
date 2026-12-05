@@ -445,6 +445,20 @@ type Result struct {
 	OutputTokens    *int64 `json:"output_tokens,omitempty"`
 	CachedTokens    *int64 `json:"cached_tokens,omitempty"`
 	ReasoningTokens *int64 `json:"reasoning_tokens,omitempty"`
+	// UsageReplay carries normalized adapter observations so recovery can
+	// rebuild the ledger from an installed result before advancing state.
+	UsageSession       string        `json:"usage_session,omitempty"`
+	UsageScope         string        `json:"usage_scope,omitempty"`
+	UsageObservationID string        `json:"usage_observation_id,omitempty"`
+	UsageCounters      UsageCounters `json:"usage_counters,omitempty"`
+	UsageIncomplete    bool          `json:"usage_incomplete,omitempty"`
+	UsageUnattributed  bool          `json:"usage_unattributed,omitempty"`
+	UsageFresh         bool          `json:"usage_fresh,omitempty"`
+	UsageSnapshot      *UsageCursor  `json:"usage_snapshot,omitempty"`
+	UsageSteps         []UsageStep   `json:"usage_steps,omitempty"`
+	UsageQuotaKnown    bool          `json:"usage_quota_known,omitempty"`
+	UsageQuotaScope    string        `json:"usage_quota_scope,omitempty"`
+	UsageQuotaDetail   string        `json:"usage_quota_detail,omitempty"`
 	// Incomplete marks partial coverage without inventing exact billing.
 	// Unattributed marks interrupted observations that cannot be attributed
 	// to their scope. QuotaKind carries a provider-neutral quota signal
@@ -1067,6 +1081,9 @@ func validateResult(r Result) error {
 	if err := checkText(r.Model, "result model", 256); err != nil {
 		return err
 	}
+	if err := validateResultUsage(r); err != nil {
+		return err
+	}
 	if r.Phase == "attested-interruption" {
 		if r.Passed || r.Cleanup != CleanupConfirmed || r.CleanupDetail == "" {
 			return fmt.Errorf("state: attested interruption requires confirmed cleanup without phase success")
@@ -1099,6 +1116,9 @@ var resultFields = map[string]bool{
 	"passed": true, "duration_ms": true, "detail": true, "output_excerpt": true,
 	"cleanup": true, "cleanup_detail": true, "task_parent": true, "candidate": true,
 	"input_tokens": true, "output_tokens": true, "cached_tokens": true, "reasoning_tokens": true,
+	"usage_session": true, "usage_scope": true, "usage_observation_id": true, "usage_counters": true,
+	"usage_incomplete": true, "usage_unattributed": true, "usage_fresh": true, "usage_snapshot": true,
+	"usage_steps": true, "usage_quota_known": true, "usage_quota_scope": true, "usage_quota_detail": true,
 	"incomplete": true, "unattributed": true, "quota_kind": true,
 	"phase": true, "model": true,
 	"pid": true, "pgid": true, "session_id": true, "attempt": true,

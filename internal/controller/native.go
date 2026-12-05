@@ -130,6 +130,12 @@ type nativeTurn struct {
 	session, outcome, verdict, summary, reason string
 	kind, detail, cleanupDetail                string
 	input, output, cached                      *int64
+	codexUsage                                 *codex.Usage
+	codexSnapshot                              *codex.Usage
+	stepUsage                                  *opencode.Usage
+	stepParts                                  []opencode.StepUsageObservation
+	quota                                      state.QuotaObservation
+	quotaKnown                                 bool
 	handoff                                    Handoff
 	findings                                   []Finding
 	decisions                                  []string
@@ -142,6 +148,7 @@ type nativeRequest struct {
 	deadline                                 time.Duration
 	parentEnv                                []string
 	privateDir                               string
+	baseline                                 *codex.Usage
 }
 
 func (n *nativeAgents) run(ctx context.Context, w *state.Writer, runner *process.Runner, seq uint64, key string, req nativeRequest) (nativeTurn, error) {
@@ -176,6 +183,8 @@ func (n *nativeAgents) launch(ctx context.Context, runner *process.Runner, runID
 			session:   result.SessionID, outcome: result.Outcome, summary: result.Summary, reason: result.BlockReason,
 			kind: result.ErrorKind, detail: nativeDetail(result.Detail, err), cleanupDetail: result.CleanupDetail,
 			input: result.Usage.InputTokens, output: result.Usage.OutputTokens, cached: result.Usage.CachedTokens,
+			stepUsage: &result.Usage, stepParts: result.StepUsage, quotaKnown: result.Quota.Known,
+			quota: state.QuotaObservation{Role: state.RoleDeveloper, Scope: result.Usage.Scope, Kind: result.Quota.Kind, Detail: result.Quota.Detail},
 		}
 	}
 	purpose := codex.PurposeImplement
@@ -185,7 +194,7 @@ func (n *nativeAgents) launch(ctx context.Context, runner *process.Runner, runID
 	result, err := codex.Run(ctx, runner, n.reviewer, codex.Request{
 		RunID: runID, TaskID: req.taskID, OpID: opID, Purpose: purpose, WorkDir: req.dir, PrivateDir: req.privateDir,
 		Prompt: req.prompt, ResumeSessionID: req.resumeID, CandidateCommit: req.candidate, CriteriaCount: req.criteria,
-		Deadline: req.deadline, ParentEnv: req.parentEnv, OnStart: onStart, StartGuard: guard,
+		Deadline: req.deadline, ParentEnv: req.parentEnv, OnStart: onStart, StartGuard: guard, Baseline: req.baseline,
 	}, n.evidence.CodexCaps, observe)
 	findings := make([]Finding, 0, len(result.Findings))
 	for _, finding := range result.Findings {
@@ -197,6 +206,8 @@ func (n *nativeAgents) launch(ctx context.Context, runner *process.Runner, runID
 		session:   result.SessionID, outcome: result.Outcome, verdict: result.Verdict, summary: result.Summary, reason: result.BlockReason,
 		kind: result.ErrorKind, detail: nativeDetail(result.Detail, err), cleanupDetail: result.CleanupDetail,
 		input: result.Usage.InputTokens, output: result.Usage.OutputTokens, cached: result.Usage.CachedTokens,
+		codexUsage: &result.Usage, codexSnapshot: result.Snapshot, quotaKnown: result.Quota.Known,
+		quota:   state.QuotaObservation{Role: state.RoleReviewer, Scope: result.Usage.Scope, Kind: result.Quota.Kind, Detail: result.Quota.Detail},
 		handoff: Handoff(result.Correction), findings: findings, decisions: result.Decisions,
 	}
 }
@@ -326,7 +337,14 @@ func (t nativeTurn) record(snap *state.Snapshot, result *state.Result, record *I
 	record.Started = t.started
 	record.Input, record.Output, record.Cached = t.input, t.output, t.cached
 	if t.started {
-		addUsage(snap, record.Role, t.input, t.output, t.cached)
+		if t.uncertain {
+			result.Cleanup = state.CleanupUncertain
+			result.CleanupDetail = nonEmptyOr(t.cleanupDetail, "process cleanup unconfirmed")
+		}
+		if err := recordNativeUsage(snap, result, record, t); err != nil {
+			result.Detail = shortMsg(err)
+			hold = "usage_incomplete: durable usage evidence capacity or validation failed"
+		}
 	}
 	if t.kind != "" {
 		result.Detail = boundedText(t.detail, 4096)
@@ -345,6 +363,175 @@ func (t nativeTurn) record(snap *state.Snapshot, result *state.Result, record *I
 		blocked = t.detail
 	}
 	return hold, blocked
+}
+
+func recordNativeUsage(snap *state.Snapshot, result *state.Result, record *InvocationRecord, turn nativeTurn) error {
+	if turn.codexUsage != nil {
+		u := turn.codexUsage
+		result.UsageSession, result.UsageScope = u.SessionID, u.Scope
+		result.UsageObservationID = FormatOpID(result.Seq)
+		result.UsageCounters = state.UsageCounters{Input: u.InputTokens, Output: u.OutputTokens, Cached: u.CachedTokens, Reasoning: u.ReasoningTokens}
+		result.UsageIncomplete, result.UsageUnattributed = u.Incomplete, u.Unattributed
+		result.Incomplete, result.Unattributed = u.Incomplete, u.Unattributed
+		result.UsageFresh = result.Native == nil || result.Native.ResumeID == ""
+		if turn.codexSnapshot != nil && turn.codexSnapshot.SessionID == turn.session && turn.codexSnapshot.Scope == codex.UsageScopeCumulativeSnapshot {
+			base := turn.codexSnapshot
+			result.UsageScope = base.Scope
+			result.UsageCounters = state.UsageCounters{Input: base.InputTokens, Output: base.OutputTokens, Cached: base.CachedTokens, Reasoning: base.ReasoningTokens}
+			result.UsageIncomplete, result.UsageUnattributed = base.Incomplete, base.Unattributed
+			result.Incomplete, result.Unattributed = base.Incomplete, base.Unattributed
+			result.UsageSnapshot = &state.UsageCursor{Session: turn.session, Role: record.Role, Scope: base.Scope,
+				Input: base.InputTokens, Output: base.OutputTokens, Cached: base.CachedTokens, Reasoning: base.ReasoningTokens,
+				Incomplete: base.Incomplete, Unattributed: base.Unattributed, UpdatedSeq: result.Seq}
+		} else {
+			// Without a verified cumulative snapshot the cursor cannot advance.
+			// Preserve an unknown turn and taint any old cursor so a later
+			// cumulative observation cannot silently span this gap.
+			resumeID := ""
+			if result.Native != nil {
+				resumeID = result.Native.ResumeID
+			}
+			if result.UsageSession == "" || result.UsageSession != turn.session {
+				result.UsageSession = nonEmptyOr(turn.session, nonEmptyOr(resumeID, FormatOpID(result.Seq)))
+			}
+			result.UsageIncomplete, result.Incomplete = true, true
+			result.UsageCounters = state.UsageCounters{}
+			result.UsageUnattributed = !result.UsageFresh && resumeID != ""
+			result.Unattributed = result.UsageUnattributed
+			result.UsageScope = nonEmptyOr(u.Scope, "turn")
+			result.UsageSteps = []state.UsageStep{{Session: result.UsageSession, Part: FormatOpID(result.Seq), Counters: result.UsageCounters}}
+		}
+	} else if turn.stepUsage != nil {
+		u := turn.stepUsage
+		result.UsageSession, result.UsageScope = u.SessionID, nonEmptyOr(u.Scope, "step")
+		result.UsageIncomplete = u.Incomplete
+		result.Incomplete = u.Incomplete
+		limit := len(turn.stepParts)
+		if limit > state.MaxResultUsageSteps {
+			limit = state.MaxResultUsageSteps
+			result.UsageIncomplete, result.Incomplete = true, true
+		}
+		for i := 0; i < limit; i++ {
+			part := turn.stepParts[i]
+			if part.SessionID != u.SessionID || part.PartID == "" {
+				continue
+			}
+			result.UsageSteps = append(result.UsageSteps, state.UsageStep{Session: part.SessionID, Part: part.PartID,
+				Counters: state.UsageCounters{Input: part.InputTokens, Output: part.OutputTokens, Cached: part.CachedTokens, Reasoning: part.ReasoningTokens}})
+		}
+		if len(result.UsageSteps) == 0 {
+			// Aggregate counters without per-part identity cannot be replayed
+			// safely across resumed OpenCode operations. Retain unknown coverage.
+			result.UsageSteps = []state.UsageStep{{Session: nonEmptyOr(u.SessionID, FormatOpID(result.Seq)), Part: FormatOpID(result.Seq)}}
+			result.UsageIncomplete, result.Incomplete = true, true
+		}
+	} else {
+		result.UsageSession = nonEmptyOr(turn.session, FormatOpID(result.Seq))
+		result.UsageScope = "turn"
+		result.UsageIncomplete, result.Incomplete = true, true
+		result.UsageSteps = []state.UsageStep{{Session: result.UsageSession, Part: FormatOpID(result.Seq)}}
+	}
+	if turn.quotaKnown {
+		result.UsageQuotaKnown, result.UsageQuotaScope, result.UsageQuotaDetail = true, turn.quota.Scope, turn.quota.Detail
+		result.QuotaKind = turn.quota.Kind
+	}
+	return applyResultUsage(snap, *result, record.Role, record.Phase, record.Model, record.DurationMs)
+}
+
+// applyResultUsage applies a durable, provider-neutral result to a snapshot
+// copy so capacity or validation errors cannot leave half-applied usage.
+func applyResultUsage(snap *state.Snapshot, result state.Result, role, phase, model string, duration int64) error {
+	encoded, err := json.Marshal(snap)
+	if err != nil {
+		return err
+	}
+	var next state.Snapshot
+	if err := json.Unmarshal(encoded, &next); err != nil {
+		return err
+	}
+	steps := 0
+	for _, step := range result.UsageSteps {
+		if !next.ObservedSteps[step.Session+":"+step.Part] {
+			steps++
+		}
+	}
+	scopes := 0
+	if result.UsageScope != "" {
+		if _, ok := next.UsageScopes[state.ScopeKey(role, result.UsageScope)]; !ok {
+			scopes = 1
+		}
+	}
+	cursors := 0
+	if result.UsageSnapshot != nil {
+		if _, ok := next.UsageBaselines[result.UsageSnapshot.Session]; !ok {
+			cursors = 1
+		}
+	}
+	quotas := 0
+	if result.UsageQuotaKnown {
+		found := false
+		for _, q := range next.QuotaObservations {
+			if q.Seq == result.Seq && q.Role == role && q.Scope == result.UsageQuotaScope && q.Kind == result.QuotaKind && q.Detail == result.UsageQuotaDetail {
+				found = true
+				break
+			}
+		}
+		if !found {
+			quotas = 1
+		}
+	}
+	turns := 0
+	foundTurn := false
+	for _, turn := range next.TurnEvidence {
+		foundTurn = foundTurn || turn.Seq == result.Seq
+	}
+	if !foundTurn {
+		turns = 1
+	}
+	if err := state.CheckUsageCapacity(next, scopes, cursors, turns, quotas, steps); err != nil {
+		return err
+	}
+	if result.UsageSnapshot != nil {
+		c := result.UsageSnapshot
+		if err := state.RecordCumulative(&next, result.Seq, role, c.Scope, phase, c.Session, model, duration,
+			state.UsageCounters{Input: c.Input, Output: c.Output, Cached: c.Cached, Reasoning: c.Reasoning}, c.Incomplete, c.Unattributed, result.UsageFresh); err != nil {
+			return err
+		}
+		if err := state.SetUsageCursorMetadata(&next, c.Session, c.Session, true); err != nil {
+			return err
+		}
+		if result.Cleanup == state.CleanupUncertain && c.Incomplete {
+			if err := state.SetUsageInterruption(&next, result.Seq, c.Session, result.TaskID, "process", nonEmptyOr(result.CleanupDetail, "process cleanup unconfirmed")); err != nil {
+				return err
+			}
+		}
+	} else if len(result.UsageSteps) > 0 {
+		for i, step := range result.UsageSteps {
+			incomplete := result.UsageIncomplete && i == 0
+			stepDuration := int64(0)
+			if i == 0 {
+				stepDuration = duration
+			}
+			if err := state.RecordStep(&next, result.Seq, role, nonEmptyOr(result.UsageScope, "step"), phase,
+				step.Session, step.Part, model, stepDuration, step.Counters, incomplete); err != nil {
+				return err
+			}
+		}
+		if result.UsageUnattributed {
+			if _, ok := next.UsageBaselines[result.UsageSession]; ok {
+				if err := state.SetUsageInterruption(&next, result.Seq, result.UsageSession, result.TaskID, "process", nonEmptyOr(result.CleanupDetail, "cumulative usage observation missing")); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if result.UsageQuotaKnown {
+		if err := state.RecordQuota(&next, result.Seq, role, result.UsageQuotaScope, result.QuotaKind, result.UsageQuotaDetail); err != nil {
+			return err
+		}
+	}
+	*snap = next
+	return nil
 }
 
 func checkNativeResume(snap state.Snapshot, launch *state.NativeSession) error {
@@ -471,9 +658,31 @@ func settleNativeImplementation(a *runImplArgs, invocation *implementationProces
 }
 
 func nativeImplementationRequest(a *runImplArgs, invocation *implementationProcess) nativeRequest {
+	var baseline *codex.Usage
+	if invocation.role == state.RoleReviewer {
+		baseline = verifiedCodexBaseline(a.w.Snapshot(), invocation.resumeID)
+	}
 	return nativeRequest{
 		dev: invocation.role == state.RoleDeveloper, taskID: a.taskID, dir: invocation.spec.Dir,
 		prompt: invocation.prompt, deadline: invocation.deadline, resumeID: invocation.resumeID, parentEnv: a.parentEnv,
+		baseline: baseline,
+	}
+}
+
+func verifiedCodexBaseline(snap state.Snapshot, session string) *codex.Usage {
+	if session == "" {
+		return nil
+	}
+	cursor, ok := snap.UsageBaselines[session]
+	if !ok || !cursor.CursorVerified || cursor.ThreadSessionID != session || cursor.Role != state.RoleReviewer ||
+		cursor.Scope != codex.UsageScopeCumulativeSnapshot {
+		return nil
+	}
+	return &codex.Usage{
+		SessionID: session, Scope: codex.UsageScopeCumulativeSnapshot,
+		InputTokens: cursor.Input, OutputTokens: cursor.Output,
+		CachedTokens: cursor.Cached, ReasoningTokens: cursor.Reasoning,
+		Incomplete: cursor.Incomplete, Unattributed: cursor.Unattributed,
 	}
 }
 
@@ -491,6 +700,9 @@ func recordNativeImplementation(a *runImplArgs, invocation *implementationProces
 	}
 	snap := a.w.Snapshot()
 	out.pauseReason, out.blockReason = turn.record(&snap, &result, &out.record)
+	if a.clocks.plan != nil && turn.started {
+		a.clocks.plan.holdObservedNativeUsage(snap, invocation.role, out.pauseReason)
+	}
 	switch {
 	case turn.uncertain:
 		out.uncertain, out.diagnostics = true, result.CleanupDetail
@@ -521,6 +733,7 @@ func settleNativeReview(ctx context.Context, a *runReviewArgs, seq uint64, key, 
 	turn, err := a.native.run(ctx, a.w, a.runner, seq, key, nativeRequest{
 		review: true, taskID: a.taskID, dir: path, prompt: prompt, candidate: a.candidate,
 		criteria: len(a.task.AcceptanceCriteria), deadline: deadline, resumeID: resumeID, parentEnv: a.parentEnv,
+		baseline: verifiedCodexBaseline(a.w.Snapshot(), resumeID),
 	})
 	if err != nil {
 		return nil, err
@@ -536,6 +749,9 @@ func settleNativeReview(ctx context.Context, a *runReviewArgs, seq uint64, key, 
 	}
 	snap := a.w.Snapshot()
 	out.pauseReason, out.blockReason = turn.record(&snap, &result, &out.record)
+	if p, _ := ctx.Value(planContextKey{}).(*planExecution); p != nil && turn.started {
+		p.holdObservedNativeUsage(snap, state.RoleReviewer, out.pauseReason)
+	}
 	switch {
 	case turn.uncertain:
 		out.uncertain, out.diagnostics = true, result.CleanupDetail

@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"bytes"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -36,6 +38,31 @@ func TestProjectPlanStatusIncludesElapsedWaitsAndOperationIdentity(t *testing.T)
 	}
 	if got.Usage[state.RoleDeveloper].Invocations != 2 {
 		t.Fatalf("usage = %+v", got.Usage)
+	}
+}
+
+func TestProjectPlanStatusSummarizesUsageWithoutSessionDetails(t *testing.T) {
+	snap := state.Snapshot{
+		RunStatus: state.RunPaused, StopReason: "native_quota: provider hold",
+		Usage:             map[string]state.RoleUsage{state.RoleReviewer: {Invocations: 2, InputTokens: 50, Unknown: 1, Incomplete: true}},
+		UsageScopes:       map[string]state.RoleUsage{"reviewer:private-provider-scope": {InputTokens: 50}},
+		UsageBaselines:    map[string]state.UsageCursor{"private-session-id": {Session: "private-session-id"}},
+		TurnEvidence:      []state.TurnRecord{{Seq: 1, Model: "private-model"}},
+		QuotaObservations: []state.QuotaObservation{{Seq: 1, Role: state.RoleReviewer, Scope: "private-scope", Kind: "rate_limit", Detail: "private provider detail"}},
+	}
+	got := ProjectPlanStatus(snap, time.Now())
+	if got.Usage[state.RoleReviewer].Unknown != 1 || got.UsageScopeCount != 1 || got.UsageBaselineCount != 1 ||
+		got.TurnEvidenceCount != 1 || got.QuotaObservationCount != 1 || !got.QuotaHold {
+		t.Fatalf("usage summary = %+v", got)
+	}
+	b, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"private-session-id", "private-provider-scope", "private-model", "private provider detail"} {
+		if bytes.Contains(b, []byte(secret)) {
+			t.Fatalf("status leaked %q: %s", secret, b)
+		}
 	}
 }
 
