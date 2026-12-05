@@ -480,10 +480,10 @@ native adapter work.
 **Exit gate** `go test ./... -run TestNativeAdapterFlow` executes the complete
 loop against fake executables speaking native formats, with fresh developer
 turns and resumed review by default, plus configured alternatives.
-As soon as MVP-12 lands, run the disposable native
-smoke upon explicit owner authorization. Record the observed results or the
-pending authorization. Keep native execution inside the supervised harness
-until the recovery and workspace safety gates pass.
+The [MVP-12 smoke report](MVP-12_SMOKE_REPORT.md) records the completed
+supervised native experiment, its earlier holds, and remaining validation
+gaps. Keep native execution inside the supervised harness until the
+recovery and workspace safety gates pass.
 
 ### MVP-10 — Implement wrapped OpenCode development
 
@@ -524,6 +524,12 @@ until the recovery and workspace safety gates pass.
 
 ### MVP-12 — Run the configured single-task native experiment
 
+- **Status** The third authorized smoke completed with OpenCode 2.4.4 and
+  Codex 0.172.0. Two invalid developer payloads triggered bounded Codex
+  takeover. The mandatory gate and independent review passed and the
+  controller published a private approved checkpoint. Real review-session
+  reuse and the review-driven correction loop remain unverified.
+  See the [smoke report](MVP-12_SMOKE_REPORT.md).
 - **Objective and dependencies** Validate the native handoff as soon as the
   single-task controller and both adapters exist. Depends on MVP-06,
   MVP-10 and MVP-11.

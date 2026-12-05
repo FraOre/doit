@@ -7,6 +7,11 @@ the [agent protocol](AGENT_PROTOCOL.md), and the [CLI specification](CLI_SPECIFI
 The compatibility baselines are OpenCode 2.4.3 and Codex CLI 0.172.0.
 [ADR 0001](adr/0001-native-deterministic-orchestration.md#experimental-evidence)
 
+**Status** The third authorized native smoke completed on 5 December 2026
+with a passing gate, independent approval, and private publication after
+bounded Codex takeover. The [smoke report](MVP-12_SMOKE_REPORT.md) records
+all three attempts and the paths still awaiting real-agent evidence.
+
 ## Harness integration
 
 - Wire `init` to create the private local configuration template, refuse
@@ -108,6 +113,4 @@ DOIT_REAL_AGENT_TESTS=1 DOIT_REAL_SMOKE_AUTHORIZATION=1 \
   go test ./... -run '^TestRealNativeSmoke$' -count=1 -timeout=25m -v
 ```
 
-The real experiment remains pending separate authorization. Fake
-acceptance does not establish interoperability with the owner's installed
-native CLIs or profile.
+Separate owner authorization applies to each future paid experiment.

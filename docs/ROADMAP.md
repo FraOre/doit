@@ -51,6 +51,12 @@ a fixed invocation budget.
 
 Tasks MVP-10 through MVP-12.
 
+The third authorized MVP-12 smoke completed on 5 December 2026 using
+OpenCode 2.4.4 and Codex 0.172.0. The controller published an independently
+approved private checkpoint after bounded Codex takeover. A real
+review-driven correction and review-session reuse still need validation.
+See the [smoke report](MVP-12_SMOKE_REPORT.md).
+
 ## Milestone 4 — Recover and control unattended runs
 
 Expose resume, pause, and stop with conservative operator reconciliation and
@@ -91,7 +97,14 @@ Potential future features:
 - Adaptive reasoning escalation.
 - Parallel agent execution.
 - More sophisticated Git integration.
-- Additional coding agents.
+- Capability-based adapter compatibility. Determine support through
+  inference-free capability checks and required runtime protocol evidence.
+  Reduce dependence on release-specific exceptions and keep observed
+  versions for diagnostics and compatibility fixtures.
+- A Claude Code adapter using the same supervised adapter contract.
+  Verify capability detection, session identity, structured results,
+  usage reporting when available, and process cleanup before enabling
+  paid execution.
 - Advanced quota scheduling.
 - Cross-project workflow management.
 
