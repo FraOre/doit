@@ -222,7 +222,7 @@ type Capabilities struct {
 	SupportsStrictConfig   bool
 }
 
-var versionLine = regexp.MustCompile(`(?m)^[ \t]*v?(\d+\.\d+\.\d+(?:[-+][\w.+-]+)?)[ \t\r]*$`)
+var versionLine = regexp.MustCompile(`(?m)^[ \t]*(?:codex-cli[ \t]+)?v?(\d+\.\d+\.\d+(?:[-+][\w.+-]+)?)[ \t\r]*$`)
 
 var reasoningRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 

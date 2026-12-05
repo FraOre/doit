@@ -9,15 +9,14 @@ import (
 )
 
 // The runner targets Darwin and Linux. Elsewhere group ownership cannot
-// be established, so signalling is refused and every group reads as
-// alive to force an explicit uncertain outcome.
+// be established, so signalling is refused and every group is unverifiable.
 func setGroupAttr(cmd *exec.Cmd) {}
 
 func signalTerm(pgid int) bool { return false }
 
 func signalKill(pgid int) bool { return false }
 
-func groupAlive(pgid int) bool { return true }
+func probeGroup(pgid int) string { return "unsupported platform" }
 
 func exitSignal(ps *os.ProcessState) (string, bool) { return "", false }
 

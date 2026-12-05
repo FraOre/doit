@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -72,7 +73,13 @@ set -eu
 [ "$1" = --isolated-review ] && shift
 [ "${XDG_DATA_HOME:-}" = "" ] && [ "$CODEX_HOME" = "$FAKE_DIR/review-profile" ]
 case "$*" in
-  --version) echo '0.172.0'; exit ;;
+  --version)
+    if [ "$FAKE_MODE" = probe-survivors ]; then
+      for member in 1 2 3 4 5; do
+        /bin/sh -c 'read -r release < "$1"' helper "$FAKE_DIR/release" </dev/null >/dev/null 2>&1 &
+      done
+    fi
+    echo '0.172.0'; exit ;;
   *'exec --help')
     if [ "$FAKE_MODE" = probe-gate-drift ]; then
       [ -x "$FAKE_GATE_PATH" ]
@@ -179,6 +186,46 @@ func nativeFixture(t *testing.T, mode, version, settings string) (singleFixture,
 	}
 	put(f.configPath, string(data))
 	return f, validateSingle(t, f), dir
+}
+
+func TestNativePreflightPersistsCleanupDiagnostics(t *testing.T) {
+	f, v, dir := nativeFixture(t, "probe-survivors", "", "")
+	release := filepath.Join(dir, "release")
+	if err := syscall.Mkfifo(release, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	control, err := os.OpenFile(release, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = control.WriteString("\n\n\n\n\n")
+		_ = control.Close()
+	})
+
+	out, err := RunSingleTask(t.Context(), StartOptions{Validation: v, StateRoot: v.StateRoot, ParentEnv: f.parentEnv, Native: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := mustLoadSnapshot(t, v.StateRoot, out.RunID)
+	op := snap.CurrentOperation
+	if out.RunStatus != state.RunPaused || !strings.HasPrefix(out.BlockReason, "process_uncertain: ") ||
+		!snap.HasUnresolvedExecution() || op == nil || op.Kind != state.OpPreflight || op.Cleanup != state.CleanupUncertain {
+		t.Fatalf("expected a durable preflight fence, got status %q, reason %q, operation %+v", out.RunStatus, out.BlockReason, op)
+	}
+	if snap.Reservations.DeveloperInvocations != 0 || snap.Reservations.ReviewerInvocations != 0 {
+		t.Fatalf("preflight allowed a native turn reservation: %+v", snap.Reservations)
+	}
+	result, err := state.LoadResult(v.StateRoot, out.RunID, op.Seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	detail := result.CleanupDetail
+	if result.Passed || result.Cleanup != state.CleanupUncertain || detail != op.CleanupDetail || len(detail) <= 300 || len(detail) > 1024 ||
+		!strings.Contains(detail, "final group probe: present; group snapshot: ") ||
+		strings.Count(detail, ` exe="sh"`) != 4 || !strings.HasSuffix(detail, "more members omitted") {
+		t.Fatalf("expected matching bounded cleanup diagnostics in the operation and failed result, got %q and %q", op.CleanupDetail, detail)
+	}
 }
 
 func TestNativeAdapterFlow(t *testing.T) {

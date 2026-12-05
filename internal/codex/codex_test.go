@@ -68,7 +68,8 @@ for a in "$@"; do
   esac
 done
 if [ "$has_version" = 1 ]; then
-  echo "${FAKE_VERSION:-0.172.0}"
+  printf '%s\n' "${FAKE_VERSION:-0.172.0}"
+  if [ -n "$FAKE_VERSION_STDERR" ]; then printf '%s\n' "$FAKE_VERSION_STDERR" >&2; fi
   exit 0
 fi
 if [ "$has_help" = 1 ]; then
@@ -1028,6 +1029,33 @@ func TestCodexAdapter(t *testing.T) {
 		}
 		if !caps.SupportsNoDaemon {
 			t.Fatalf("unknown version must continue when capabilities hold: %+v", caps)
+		}
+	})
+
+	t.Run("version output forms", func(t *testing.T) {
+		work := t.TempDir()
+		bin := t.TempDir()
+		fake := writeFake(t, bin, "codex")
+		parent := testParentEnv(t, bin)
+		const unparseable = "codex: unknown version (unparseable version output)"
+		for _, tc := range []struct {
+			name, stdout, stderr, version, warning string
+		}{
+			{name: "native", stdout: "codex-cli 0.172.0", stderr: "WARNING: could not create PATH aliases", version: PinnedVersion},
+			{name: "bare", stdout: "0.172.0", version: PinnedVersion},
+			{name: "legacy prefix and whitespace", stdout: "\tv0.172.0 \r", version: PinnedVersion},
+			{name: "native prerelease", stdout: "codex-cli 0.172.1-beta.1+build", version: "0.172.1-beta.1+build", warning: "codex: unknown version 0.172.1-beta.1+build (baseline 0.172.0)"},
+			{name: "unrelated prefix", stdout: "other-cli 0.172.0", warning: unparseable},
+			{name: "ambiguous across streams", stdout: "codex-cli 0.172.0", stderr: "0.172.0", warning: unparseable},
+			{name: "ambiguous on stdout", stdout: "codex-cli 0.172.0\n9.9.9", warning: unparseable},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := baseConfig(fake, map[string]string{"FAKE_VERSION": tc.stdout, "FAKE_VERSION_STDERR": tc.stderr})
+				version, warning, err := ProbeVersion(context.Background(), process.New(), cfg, work, parent)
+				if err != nil || version != tc.version || warning != tc.warning {
+					t.Fatalf("ProbeVersion = (%q, %q, %v), want (%q, %q, nil)", version, warning, err, tc.version, tc.warning)
+				}
+			})
 		}
 	})
 

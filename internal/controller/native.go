@@ -70,9 +70,11 @@ func preflightNative(ctx context.Context, w *state.Writer, runner *process.Runne
 		detail = hold
 	}
 	cleanup, cleanupDetail := state.CleanupConfirmed, "no active native probe"
-	if runner.Fenced() {
-		cleanup, cleanupDetail = state.CleanupUncertain, "native probe cleanup unconfirmed"
-		hold = "process_uncertain: " + cleanupDetail
+	if fenceDetail, fenced := runner.FenceDetail(); fenced {
+		const reason = "native probe cleanup unconfirmed"
+		cleanup = state.CleanupUncertain
+		cleanupDetail = nonEmptyOr(boundedText(fenceDetail, 1024), reason)
+		hold = "process_uncertain: " + reason
 	}
 	evidence, err := json.Marshal(agents.evidence)
 	if err != nil {

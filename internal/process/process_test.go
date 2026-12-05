@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -108,6 +109,29 @@ func waitFor(t *testing.T, timeout time.Duration, cond func() bool, what string)
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for %s", what)
+}
+
+func TestGroupSnapshot(t *testing.T) {
+	const member = " 42 100 1 S+ Sat Dec  5 15:15:11 2026 /example/path/test helper\n"
+	table := " 43 200 1 S Sat Dec  5 15:15:11 2026 /example/other-group\n" +
+		" 42 200 1 S invalid start time fields here /example/malformed\n" +
+		strings.Repeat(member, groupSnapshotMembers+1)
+	const wantMember = `pid=100 ppid=1 state=S+ start=2026-12-05T15:15:11Z exe="test helper"`
+	want := strings.Repeat(wantMember+", ", groupSnapshotMembers) + "more members omitted"
+	if got := formatGroupMembers(table, 42); got != want {
+		t.Fatalf("group snapshot = %q, want %q", got, want)
+	}
+	if got := formatGroupMembers(table, 44); got != "no members observed" {
+		t.Fatalf("empty snapshot = %q", got)
+	}
+
+	var output processTable
+	if _, err := output.Write(make([]byte, groupSnapshotBytes)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := output.Write([]byte("overflow")); err == nil || !output.limitReached || output.data.Len() != groupSnapshotBytes {
+		t.Fatalf("output cap failed: err=%v limitReached=%v length=%d", err, output.limitReached, output.data.Len())
+	}
 }
 
 func TestProcessGroupLifecycle(t *testing.T) {
@@ -481,12 +505,25 @@ func TestProcessGroupLifecycle(t *testing.T) {
 
 	t.Run("leader exit with live group is uncertain and fences", func(t *testing.T) {
 		dir := t.TempDir()
-		ready := filepath.Join(dir, "ready")
-		// Grandchild keeps the group alive but releases the stdio pipes so
-		// the test isolates group survival from drain behavior.
-		script := writeScript(t, "orphan.sh", "#!/bin/sh\n( echo ok > \"$1\"; sleep 30 >/dev/null 2>&1 ) &\nwhile [ ! -f \"$1\" ]; do sleep 0.05; done\necho $!\nexit 0\n")
+		release := filepath.Join(dir, "release")
+		if err := syscall.Mkfifo(release, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		control, err := os.OpenFile(release, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer control.Close()
+		defer func() { _, _ = control.WriteString("exit\n") }()
+		// The descendant releases the runner's pipes and waits for the
+		// test to release it, independent of cleanup and sampling timing.
+		script := writeScript(t, "orphan.sh", `#!/bin/sh
+/bin/sh -c 'read -r release < "$1"' helper "$1" </dev/null >/dev/null 2>&1 &
+echo $!
+exit 0
+`)
 		r := New()
-		res, err := r.Run(context.Background(), Spec{Path: script, Args: []string{ready}, Dir: dir, Env: testEnv(t, nil, nil)})
+		res, err := r.Run(context.Background(), Spec{Path: script, Args: []string{release}, Dir: dir, Env: testEnv(t, nil, nil)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -500,6 +537,14 @@ func TestProcessGroupLifecycle(t *testing.T) {
 		if cerr != nil || gpid <= 0 {
 			t.Fatalf("cannot parse grandchild pid from %q", res.Stdout)
 		}
+		if !strings.HasPrefix(res.CleanupDetail, "process group has survivors; final group probe: present; group snapshot: ") {
+			t.Fatalf("expected the last group probe and snapshot in cleanup detail: %q", res.CleanupDetail)
+		}
+		member := regexp.MustCompile(`\bpid=` + strconv.Itoa(gpid) +
+			` ppid=[0-9]+ state=\S+ start=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z exe="sh"`)
+		if !member.MatchString(res.CleanupDetail) {
+			t.Fatalf("snapshot lacks metadata for descendant %d: %q", gpid, res.CleanupDetail)
+		}
 		// Ownership was released with the reap and no signal may follow,
 		// so the survivor must still be alive here.
 		if err := syscall.Kill(gpid, 0); err != nil {
@@ -509,11 +554,6 @@ func TestProcessGroupLifecycle(t *testing.T) {
 		if _, err := r.Run(context.Background(), Spec{Path: script, Dir: dir, Env: testEnv(t, nil, nil)}); !errors.Is(err, ErrFenced) {
 			t.Fatalf("post-uncertainty launch: got %v, want ErrFenced", err)
 		}
-		// Reap the test helper: it was reparented, so signal and poll only.
-		_ = syscall.Kill(gpid, syscall.SIGTERM)
-		waitFor(t, 10*time.Second, func() bool {
-			return syscall.Kill(gpid, 0) == syscall.ESRCH
-		}, "grandchild exit")
 	})
 
 	t.Run("done context rejected before spawn", func(t *testing.T) {
@@ -634,12 +674,12 @@ func TestProcessGroupLifecycle(t *testing.T) {
 		if err := cmd.Wait(); err != nil {
 			t.Fatal(err)
 		}
-		if awaitAbsent(pgid, time.Now().Add(-time.Second)) {
-			t.Fatalf("absence first observed after expiry must fence, not confirm")
+		if check := awaitAbsent(pgid, time.Now().Add(-time.Second)); check.confirmed || check.lastProbe != "" {
+			t.Fatalf("expired cleanup window must prevent probing or confirming: %+v", check)
 		}
 		// Control: the same empty group confirms under a live deadline.
-		if !awaitAbsent(pgid, time.Now().Add(5*time.Second)) {
-			t.Fatalf("empty group with a live deadline must confirm")
+		if check := awaitAbsent(pgid, time.Now().Add(5*time.Second)); !check.confirmed || check.lastProbe != groupAbsent {
+			t.Fatalf("empty group with a live deadline must confirm: %+v", check)
 		}
 	})
 

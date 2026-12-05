@@ -142,7 +142,7 @@ type Result struct {
 	StdoutTotal     int64
 	StderrTotal     int64
 	Cleanup         Cleanup
-	CleanupDetail   string // stable reason; never carries environment values
+	CleanupDetail   string // reason and bounded diagnostics; never carries environment values
 	LaunchError     string // set when Started is false; never carries env values
 }
 
@@ -166,9 +166,15 @@ func New() *Runner {
 
 // Fenced reports whether a previous invocation left cleanup unconfirmed.
 func (r *Runner) Fenced() bool {
+	_, fenced := r.FenceDetail()
+	return fenced
+}
+
+// FenceDetail returns the cleanup detail that established the execution fence.
+func (r *Runner) FenceDetail() (detail string, fenced bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.fenced
+	return r.fenceDetail, r.fenced
 }
 
 // Run starts one child, waits for it under the context and Spec timeout,
@@ -297,8 +303,15 @@ func (in *invocation) reapBefore(deadline time.Time) bool {
 
 // invoke drives the full lifecycle: natural settle, managed cancellation,
 // a single reap after the final group signal, and the cleanup verdict.
-func (r *Runner) invoke(ctx context.Context, spec Spec, maxOut int64) (Result, error) {
-	var res Result
+func (r *Runner) invoke(ctx context.Context, spec Spec, maxOut int64) (res Result, err error) {
+	var group groupCheck
+	defer func() {
+		if res.Cleanup == CleanupUncertain {
+			// The cleanup decision is final and the runner is still busy.
+			// A later snapshot is diagnostic only, even if the group is gone.
+			res.CleanupDetail += group.diagnostics(res.Pid)
+		}
+	}()
 	start := time.Now()
 
 	var timeoutCh <-chan time.Time
@@ -579,7 +592,7 @@ naturalLoop:
 		res.Duration = time.Since(start)
 		// The zombie is gone after the reap, so this probe is accurate.
 		// It shares the original post-KILL deadline and never signals.
-		groupEmpty := awaitAbsent(in.pgid, killDeadline)
+		group = awaitAbsent(in.pgid, killDeadline)
 		switch {
 		case !drainedCleanly:
 			// The abort closed the read ends, so capture errors from
@@ -587,7 +600,7 @@ naturalLoop:
 			setUncertain(&res, "output drain timed out")
 		case (outFailed || errFailed) && drainedCleanly:
 			setUncertain(&res, "output capture failed")
-		case !groupEmpty:
+		case !group.confirmed:
 			setUncertain(&res, "process group has survivors")
 		default:
 			res.Cleanup = CleanupConfirmed
@@ -622,7 +635,7 @@ naturalLoop:
 	res.Duration = time.Since(start)
 	// The zombie is gone after the reap, so this probe is accurate.
 	// It shares the natural settle deadline and never signals.
-	groupEmpty := awaitAbsent(in.pgid, drainBound)
+	group = awaitAbsent(in.pgid, drainBound)
 	switch {
 	case !in.exitObserved:
 		setUncertain(&res, "leader exit unconfirmed")
@@ -632,7 +645,7 @@ naturalLoop:
 		setUncertain(&res, "output drain timed out")
 	case (outFailed || errFailed) && drainedCleanly:
 		setUncertain(&res, "output capture failed")
-	case !groupEmpty:
+	case !group.confirmed:
 		setUncertain(&res, "process group has survivors")
 	default:
 		res.Cleanup = CleanupConfirmed
@@ -648,22 +661,29 @@ naturalLoop:
 	return res, nil
 }
 
+const groupAbsent = "absent (ESRCH)"
+
+type groupCheck struct {
+	confirmed bool
+	lastProbe string
+}
+
 // awaitAbsent polls for an empty owned group until the absolute deadline.
-// It runs only after the single reap, so no zombie skews the probe, and
-// it never signals: absence here is evidence only. The caller passes the
-// phase deadline itself so the budget is never restarted or extended.
+// It runs after the single reap so the leader's zombie cannot skew the
+// probe. The caller passes the phase deadline itself.
 // The deadline is checked both before and after the probe: absence first
 // observed at or after expiry must not confirm cleanup.
-func awaitAbsent(pgid int, deadline time.Time) bool {
-	for {
-		if !time.Now().Before(deadline) {
-			return false
-		}
-		if !groupAlive(pgid) {
-			return time.Now().Before(deadline)
+func awaitAbsent(pgid int, deadline time.Time) groupCheck {
+	var check groupCheck
+	for time.Now().Before(deadline) {
+		check.lastProbe = probeGroup(pgid)
+		if check.lastProbe == groupAbsent {
+			check.confirmed = time.Now().Before(deadline)
+			break
 		}
 		time.Sleep(groupPollInterval)
 	}
+	return check
 }
 
 func closedChan(ch chan struct{}) bool {

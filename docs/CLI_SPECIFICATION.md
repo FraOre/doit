@@ -198,6 +198,12 @@ one-shot requests bound to the active controller generation. Persist them
 atomically. Stop wins over pause. Ctrl-C and SIGTERM initiate managed
 cancellation and a recoverable pause when cleanup is established.
 
+When process cleanup is uncertain, the durable cleanup detail records the
+last process-group probe outcome and a best-effort snapshot of up to four
+group members. Each entry includes PID, parent PID, process state, UTC start
+time and executable basename. The snapshot is read-only and has a separate
+diagnostic budget. Its results cannot confirm cleanup or release the fence.
+
 `resume --recover retry` and `resume --recover block` attest that the operator
 has resolved possible child processes and external effects. Retry uses only
 the remaining limits and restarts the task at a safe gate. Block preserves its

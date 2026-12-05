@@ -3,6 +3,7 @@
 package process
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"syscall"
@@ -43,17 +44,20 @@ func signalGroup(pgid int, sig syscall.Signal) bool {
 	return true
 }
 
-// groupAlive probes the owned group without signaling it. ESRCH proves the
-// group is empty; anything else means survivors or an unverifiable group.
-func groupAlive(pgid int) bool {
+// probeGroup checks the owned group with signal zero. ESRCH is the only
+// outcome that establishes absence.
+func probeGroup(pgid int) string {
 	if pgid <= 0 {
-		return true
+		return "invalid process group"
 	}
-	err := syscall.Kill(-pgid, 0)
-	if err == nil {
-		return true
+	switch err := syscall.Kill(-pgid, 0); err {
+	case nil:
+		return "present"
+	case syscall.ESRCH:
+		return groupAbsent
+	default:
+		return fmt.Sprintf("unverifiable (%v)", err)
 	}
-	return err != syscall.ESRCH
 }
 
 // exitSignal names the signal that ended the leader, if any.
