@@ -16,8 +16,8 @@ import (
 )
 
 // labeled synthetic fixtures anchored to the v2 defect (missing final
-// step_finish) and the 2.4.3 baseline. All native output below is synthetic
-// and produced by fake executables; no paid inference runs in tests.
+// step_finish) and the 2.4.3 baseline. Fake executables supply all CLI output,
+// including fixtures based on observed 2.4.4 version and help output.
 
 func testParentEnv(t *testing.T, binDir string) []string {
 	t.Helper()
@@ -60,7 +60,10 @@ for a in "$@"; do
   esac
 done
 if [ "$has_version" = 1 ]; then
-  echo "${FAKE_VERSION:-2.4.3}"
+  if [ -n "$FAKE_VERSION_STDERR" ]; then printf '%s\n' "$FAKE_VERSION_STDERR" >&2; fi
+  if [ -z "$FAKE_VERSION_STDERR" ] || [ -n "$FAKE_VERSION" ]; then
+    printf '%s\n' "${FAKE_VERSION:-2.4.3}"
+  fi
   exit 0
 fi
 if [ "$has_help" = 1 ]; then
@@ -327,6 +330,59 @@ func mustPreflight(t *testing.T, runner *process.Runner, cfg Config, workDir str
 		t.Fatalf("preflight: %v", err)
 	}
 	return caps
+}
+
+func TestOpenCode244Preflight(t *testing.T) {
+	dir := t.TempDir()
+	bin := t.TempDir()
+	fake := writeFake(t, bin, "opencode")
+	parent := testParentEnv(t, bin)
+	// Relevant lines captured from the installed 2.4.4 CLI. Run help has
+	// no explicit end-of-options declaration.
+	const runHelp = `  --session, -s string      Session ID to continue, or to create if it does not exist
+  --model, -m string        Model to use in the format provider/model#variant
+  --format choice           Output format (choices: default, json)
+  --standalone                                                        Run with a private server instead of the background service`
+	const sessionHelp = `  --max-count, -n integer    Limit to N most recent sessions (default: 100)
+  --format choice            Output format (choices: table, json)`
+
+	for _, tc := range []struct {
+		name, stdout, stderr, listExit string
+		version, missing               string
+		parserEvidence                 bool
+	}{
+		{name: "observed stdout", stdout: "opencode v2.4.4", version: "2.4.4", parserEvidence: true},
+		{name: "stderr only", stderr: "opencode v2.4.4", version: "2.4.4", parserEvidence: true},
+		{name: "ambiguous streams", stdout: "opencode v2.4.4", stderr: "opencode v2.4.3", missing: "end-of-options handling"},
+		{name: "wrapper prose", stdout: "wrapper reports opencode v2.4.4", missing: "end-of-options handling"},
+		{name: "prerelease", stdout: "opencode v2.4.4-preview", version: "2.4.4-preview", missing: "end-of-options handling"},
+		{name: "next patch", stdout: "opencode v2.4.5", version: "2.4.5", missing: "end-of-options handling"},
+		{name: "session list failure", stdout: "opencode v2.4.4", listExit: "1", version: "2.4.4", missing: "local JSON session listing", parserEvidence: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := baseConfig(fake, map[string]string{
+				"FAKE_VERSION":        tc.stdout,
+				"FAKE_VERSION_STDERR": tc.stderr,
+				"FAKE_RUN_HELP":       runHelp,
+				"FAKE_SESSION_HELP":   sessionHelp,
+				"FAKE_LIST_EXIT":      tc.listExit,
+			})
+			caps, err := Preflight(t.Context(), process.New(), cfg, dir, parent)
+			if tc.missing == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "missing mandatory capability: "+tc.missing) {
+				t.Fatalf("preflight error = %v, want missing %s", err, tc.missing)
+			}
+			if caps.Version != tc.version || !caps.UnknownVersion || caps.Warning == "" {
+				t.Fatalf("unexpected version evidence: %+v", caps)
+			}
+			if caps.SupportsEndOfOptions != tc.parserEvidence || caps.EndOfOptionsViaPinned != tc.parserEvidence {
+				t.Fatalf("unexpected end-of-options evidence: %+v", caps)
+			}
+		})
+	}
 }
 
 func TestOpenCodeAdapter(t *testing.T) {

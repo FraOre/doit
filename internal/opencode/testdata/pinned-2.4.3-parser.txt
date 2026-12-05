@@ -6,8 +6,8 @@ https://github.com/anomalyco/opencode/blob/v2.4.3/packages/cli/src/commands/comm
 The runtime delegates to Effect Command.run.
 https://github.com/anomalyco/opencode/blob/v2.4.3/packages/cli/src/framework/runtime.ts#L76-L81
 
-OpenCode's lockfile pins effect@4.1.0 at line 3010.
-https://github.com/anomalyco/opencode/blob/v2.4.3/bun.lock#L3010
+OpenCode's lockfile pins effect@4.1.0.
+https://github.com/anomalyco/opencode/blob/v2.4.3/bun.lock#L2424
 Artifact: https://registry.npmjs.org/effect/-/effect-4.1.0.tgz
 Verified SRI: sha512-lGx2MJJyrXA8RZb2UpQ/0Nkb5Utaimby7oD92+18noBxLPE85IFOvptdzau8dvcxAOwfwHo9iqapbKeFzqQM/Q==
 
@@ -24,6 +24,18 @@ Inspect the sources with `tar -xOf effect-4.1.0.tgz <archive-path>`.
   package/src/cli/Primitive.ts:994-1009 supplies the `choice` type label.
   package/src/cli/CliOutput.ts:722-726,799-806 renders each flag and its own
   description on the same row. The synthetic help fixtures mirror that row.
+
+OpenCode 2.4.4 end-of-options evidence
+
+The v2.4.4 run command declares the same variadic string message positional,
+and its runtime delegates to Effect Command.run.
+https://github.com/anomalyco/opencode/blob/v2.4.4/packages/cli/src/commands/commands.ts#L413-L420
+https://github.com/anomalyco/opencode/blob/v2.4.4/packages/cli/src/framework/runtime.ts#L76-L81
+The v2.4.4 lockfile pins effect@4.1.0 with the identical SHA-512 integrity
+above, so the lexer and subcommand parser evidence applies to this release.
+https://github.com/anomalyco/opencode/blob/v2.4.4/bun.lock#L2421
+This establishes end-of-options handling for the exact release. The native
+protocol baseline remains 2.4.3.
 
 OpenCode 2.4.3 text identity
 

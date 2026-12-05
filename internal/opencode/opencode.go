@@ -45,7 +45,7 @@
 //     profile used for the paid turn, and rejects ambiguous (duplicate-ID)
 //     records.
 //   - Effect 4.1.0 forwards operands after "--" to the active subcommand.
-//     The pinned lexer and parser evidence is documented in testdata.
+//     OpenCode 2.4.3 and 2.4.4 pin the same parser artifact (see testdata).
 //     Other versions require explicit end-of-options help. JSON must be
 //     listed on the "--format" declaration in both commands' help.
 package opencode
@@ -198,7 +198,7 @@ type Capabilities struct {
 	EndOfOptionsViaPinned bool
 }
 
-var versionLine = regexp.MustCompile(`(?m)^[ \t]*v?(\d+\.\d+\.\d+(?:[-+][\w.+-]+)?)[ \t\r]*$`)
+var versionLine = regexp.MustCompile(`(?m)^[ \t]*(?:opencode[ \t]+)?v?(\d+\.\d+\.\d+(?:[-+][\w.+-]+)?)[ \t\r]*$`)
 
 // RenderModel renders provider/model[#variant] and rejects an embedded
 // variant combined with a separate reasoning setting.
@@ -717,7 +717,7 @@ func ProbeSessionList(ctx context.Context, runner *process.Runner, cfg Config, w
 // plus an unrelated "--json-log" elsewhere is not enough) and a successful
 // local JSON listing probe through the same wrapper, worktree and profile.
 // End-of-options requires an explicit declaration in run help or the
-// verified parser dependency shipped with the pinned release.
+// verified parser dependency shipped with the release.
 func Preflight(ctx context.Context, runner *process.Runner, cfg Config, workDir string, parentEnv []string) (Capabilities, error) {
 	var caps Capabilities
 	if _, err := RenderModel(cfg.Model, cfg.Reasoning); err != nil {
@@ -748,10 +748,10 @@ func Preflight(ctx context.Context, runner *process.Runner, cfg Config, workDir 
 	caps.SupportsModel = strings.Contains(runHelp, "--model")
 	caps.SupportsSession = strings.Contains(runHelp, "--session")
 	caps.SupportsSessionList = sessHasJSON && strings.Contains(sessionHelp, "--max-count")
-	// See testdata/pinned-2.4.3-parser.txt for the lockfile integrity and the
-	// Effect 4.1.0 lexer and recursive subcommand parser source locations.
+	// See testdata/pinned-2.4.3-parser.txt for both releases' lockfile
+	// integrity and the Effect 4.1.0 lexer and parser source locations.
 	documentsEndOfOptions := endOfOptionsDeclaration.MatchString(ansiStyle.ReplaceAllString(runHelp, ""))
-	caps.EndOfOptionsViaPinned = !documentsEndOfOptions && version == PinnedVersion
+	caps.EndOfOptionsViaPinned = !documentsEndOfOptions && (version == PinnedVersion || version == "2.4.4")
 	caps.SupportsEndOfOptions = documentsEndOfOptions || caps.EndOfOptionsViaPinned
 	var missing []string
 	if !caps.SupportsStandalone {
