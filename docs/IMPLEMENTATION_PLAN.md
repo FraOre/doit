@@ -293,22 +293,35 @@ For each task, the scope below is the implementation handoff. The
 operator-configured developer owns initial implementation, fixtures, tests
 and ordinary corrections. Give the technical lead the task contract, exact
 diff and gate evidence for review. The lead directly corrects mandatory
-defects that remain at the ordinary correction limit. Final acceptance
-requires independent review and mandatory verification. Keep model
-identities and reasoning configurable in the operator profiles.
+defects that remain at the ordinary correction limit. Use prior evidence
+and targeted diagnostics to avoid repeated review cycles and unnecessary
+premium-model calls. Keep model identities and reasoning configurable in the
+operator profiles.
 Routine work earns no separate planning call. Route blocking specification
 ambiguities to the owner with a short written decision request. Use a focused
 branch and Conventional Commits after authorization. The owner can review
 locally and integrate when ready.
 
-Every task's definition of done includes its listed acceptance evidence,
-passing focused tests, documentation alongside behavior and the common
-repository checks below, with no paid inference.
+Deliver usable end-to-end software quickly. Block milestone acceptance only
+for concrete defects affecting core functionality, data integrity, essential
+safety, or uncontrolled resource consumption. Record minor defects, rare
+limited-impact cases, speculative concerns, optional improvements,
+refactoring, and optimizations in the backlog. Move to the next milestone
+when the core workflow is usable and essential acceptance criteria pass.
+Record the evidence and any deferred verification in the owner decision.
+Use dogfooding evidence to prioritize follow-up work. Each candidate
+published by doit still requires the mandatory gates and independent review
+of its exact candidate.
+
+For code changes, run focused regression tests for the changed behavior
+alongside the common checks below. Reuse applicable evidence. Reserve the
+complete suite, race testing, and macOS/Linux verification for meaningful
+integration and release gates. Routine verification uses deterministic
+fixtures with no paid inference.
 
 ```sh
 go fmt ./...
 go vet ./...
-go test ./...
 go build ./...
 ```
 
@@ -582,8 +595,14 @@ and lets an independent task proceed after a safe block.
   unresolved process or integrity fault retains the run-wide launch fence.
 - **Verification and done** Run `go test ./... -run TestResumeAfterCrash`.
   Only known-safe phases advance automatically and the hold spans runs.
+- **Owner disposition** Pragmatically accepted after the latest corrections
+  and passing targeted regressions. Independent re-review, full race
+  testing, and Linux verification remain outstanding.
+  See the [acceptance record](MVP-08_HANDOFF.md#owner-acceptance).
 
 ### MVP-09 — Control a foreground run
+
+See the [implementation handoff](MVP-09_HANDOFF.md).
 
 - **Objective and dependencies** Inspect, pause and stop without a daemon.
   Depends on MVP-08 and MVP-12.

@@ -11,6 +11,8 @@ hypothesis to measure.
 
 ## Engineering Principles
 
+- Deliver usable end-to-end software quickly while preserving essential
+  safety and integrity guarantees.
 - Keep the architecture simple, explicit, and maintainable.
 - Prefer the Go standard library whenever practical.
 - Avoid premature abstractions and speculative functionality.
@@ -68,37 +70,40 @@ recorded fixtures, and controlled subprocesses.
 
 Real-agent integration tests must be explicitly enabled.
 
-Before considering an implementation complete, run:
+Use the smallest deterministic regression set that proves the changed
+behavior and its essential guarantees. Cover critical workflow transitions,
+error handling, process lifecycle, session persistence, and recovery where
+they are affected. Reuse applicable passing evidence and avoid exhaustive
+case enumeration or repeated complete suites during corrections.
+
+For code changes, run the focused tests and common repository checks:
 
     go fmt ./...
     go vet ./...
-    go test ./...
     go build ./...
 
-Critical workflow transitions, error handling, process lifecycle,
-session persistence, and recovery behavior must be tested.
+Run the complete suite, race testing, and cross-platform verification at
+meaningful integration and release gates.
 
 ## Review and Convergence
 
-The objective of a review is to validate the approved requirements,
-not to achieve theoretical perfection.
-
-Review findings must distinguish between:
-
-- Blocking defects.
-- Non-blocking improvements.
-- Optional suggestions.
-
-Only blocking defects should require another correction cycle.
+Block MVP acceptance only for concrete defects affecting core functionality,
+data integrity, essential safety guarantees, or uncontrolled resource
+consumption. Record minor defects, rare edge cases with limited impact,
+speculative concerns, optional improvements, refactoring, and optimizations
+in the backlog. Only blocking defects warrant another correction cycle.
 
 Avoid repeatedly revisiting previously accepted decisions unless
-new evidence demonstrates a concrete problem.
+new evidence demonstrates a concrete problem. Reuse applicable review and
+test evidence, avoid unnecessary premium-model turns, and prioritize
+dogfooding evidence when deciding what to improve.
 
 Review and correction cycles must be bounded.
 The developer and technical lead each default to two correction cycles.
 The lead takes over remaining mandatory corrections when the ordinary
-budget is exhausted. Final acceptance requires independent review and
-mandatory quality gates. See [ADR 0002](docs/adr/0002-bounded-review-cycles.md).
+budget is exhausted. Inside a doit run, independent candidate review and
+mandatory quality gates remain required for publication.
+See [ADR 0002](docs/adr/0002-bounded-review-cycles.md).
 
 Inside a doit run, developers run the minimum targeted tests and
 independent reviewers may run targeted diagnostics. The controller runs
@@ -135,11 +140,14 @@ security guarantees, or approved architecture.
 
 A task is complete when:
 
-- Its acceptance criteria are satisfied.
+- The core workflow is usable end to end and its essential acceptance
+  criteria are satisfied.
 - Relevant automated tests pass.
 - Formatting, static checks, and compilation succeed.
 - No known blocking defects remain.
 - Relevant documentation is updated.
 - The implementation remains within the approved scope.
 
-Non-blocking improvements must not prevent task completion.
+Proceed to the next milestone once these conditions are met. Record the
+owner's acceptance, the evidence used, and any outstanding integration or
+release checks. Keep non-blocking improvements in the backlog.

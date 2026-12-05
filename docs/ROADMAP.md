@@ -64,7 +64,10 @@ generation-bound requests. Verify that pauses preserve active execution
 budgets and uncertain cleanup stops further launches. Enable the public
 unattended native path after the workspace and recovery safety tests pass.
 
-Tasks MVP-08 and MVP-09.
+The owner pragmatically accepted [MVP-08](MVP-08_HANDOFF.md#owner-acceptance).
+Independent re-review, full race testing, and Linux verification remain
+outstanding. [MVP-09](MVP-09_HANDOFF.md) delivers public native execution and
+foreground run controls.
 
 ## Milestone 5 — Account for usage, report outcomes and validate release
 
@@ -112,11 +115,17 @@ Post-MVP features must be prioritized using real usage evidence.
 
 ## Development Policy
 
-- Implement one focused milestone at a time.
-- Avoid unrelated refactoring.
-- Keep tests deterministic.
-- Review significant architectural changes.
-- Maintain documentation alongside implementation.
-- Prefer simple solutions that satisfy approved requirements.
+Deliver usable software quickly in focused, end-to-end milestones. Advance
+when the core workflow works and essential acceptance criteria pass. Block
+only for concrete defects in core functionality, data integrity, essential
+safety, or resource controls. Put minor issues, limited-impact edge cases,
+speculative concerns, optional improvements, refactoring, and optimizations
+in the backlog and prioritize them using real dogfooding evidence.
+
+Use deterministic targeted regressions and reuse applicable results. Save
+complete, race, and cross-platform suites for meaningful integration and
+release gates. Keep review cycles bounded, avoid unnecessary premium-model
+inference, and record outstanding checks alongside owner acceptance. Preserve
+the approved safety and integrity guarantees and document behavior changes.
 
 The roadmap describes priorities, not delivery dates.

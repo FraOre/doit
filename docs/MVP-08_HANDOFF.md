@@ -1,5 +1,21 @@
 # MVP-08 implementation handoff
 
+## Owner acceptance
+
+On 5 December 2026 the owner pragmatically accepted MVP-08 after the latest
+corrections and passing targeted regressions. Those corrections retain the
+root fence when a durable Git acknowledgement conflicts with the approved
+ref, preserve verification checkout identity and ownership across a crash,
+and publish a durably accepted review without repeating gates or paid turns.
+
+The `TestResumeAfterCrash`, `TestReconcilePlan*`, and `TestSchedulePlan*`
+groups, `go build ./...`, `go vet ./...`, and `git diff --check` passed.
+Independent re-review of the latest corrections, full race testing, and
+Linux verification remain outstanding. The owner accepted proceeding to
+[MVP-09](MVP-09_HANDOFF.md) on this evidence.
+
+## Implementation contract
+
 Implement foreground recovery with `doit [--state-dir DIR] resume RUN_ID
 [--recover retry|block]`. Continue the same approved run from durable
 evidence. Use the existing concurrent DAG scheduler and deterministic
@@ -176,8 +192,9 @@ waits and clean up fixture-owned children.
 | Budgets and sessions | Use a fake clock to show that time between writers does not change active budget. Assert the existing overlapping run-debit rule, separate task debits, unchanged prior reservations, enforcement at exhausted limits, and exact reuse of a durable fake-native session record. A missing or mismatched required session blocks before a paid turn. |
 | Entry and integrity | Cover the live writer, created and paused runs, writerless running, each terminal status, config and executable drift, unsafe worktree ownership, corrupt state and failed durability. A safely settled pending stop wins even with missing original config and executables. |
 
-Run `go test ./... -run 'TestResumeAfterCrash|TestReconcilePlan|TestSchedulePlan'`
-and the focused CLI and state tests. Before acceptance, run
+The original verification plan called for
+`go test ./... -run 'TestResumeAfterCrash|TestReconcilePlan|TestSchedulePlan'`,
+the focused CLI and state tests, and
 `go fmt ./...`, `go vet ./...`, `go test ./...` and `go build ./...`
 with native opt-in disabled. Update user-facing recovery documentation for
 the behavior delivered. Keep the patch focused on recovery and resume.
