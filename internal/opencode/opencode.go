@@ -141,6 +141,8 @@ type Request struct {
 	ResumeSessionID string
 	Deadline        time.Duration
 	ParentEnv       []string
+	// OnStart observes the paid subprocess only, after any metadata lookup.
+	OnStart func(pid int)
 }
 
 // Observer synchronously records the first trustworthy session ID during the
@@ -177,6 +179,9 @@ type Result struct {
 	Detail        string // bounded diagnostics, never carries secrets
 	Version       string // observed CLI version for session evidence
 	Warning       string // unknown-version warning, empty when pinned
+	Started       bool
+	// InvalidPayload distinguishes model output from native protocol failure.
+	InvalidPayload bool
 }
 
 // Capabilities reports the inference-free preflight for MVP-12 wiring.
@@ -715,6 +720,12 @@ func ProbeSessionList(ctx context.Context, runner *process.Runner, cfg Config, w
 // verified parser dependency shipped with the pinned release.
 func Preflight(ctx context.Context, runner *process.Runner, cfg Config, workDir string, parentEnv []string) (Capabilities, error) {
 	var caps Capabilities
+	if _, err := RenderModel(cfg.Model, cfg.Reasoning); err != nil {
+		return caps, err
+	}
+	if err := ValidateCliArgs(cfg.CliArgs); err != nil {
+		return caps, err
+	}
 	version, warning, err := ProbeVersion(ctx, runner, cfg, workDir, parentEnv)
 	if err != nil {
 		return caps, err
@@ -1711,7 +1722,9 @@ func Run(ctx context.Context, runner *process.Runner, cfg Config, req Request, c
 			}
 		}
 	}
+	spec.OnStart = req.OnStart
 	pres, runErr := runner.Run(runCtx, spec)
+	out.Started = pres.Started
 	if runErr != nil {
 		out.ErrorKind = KindCancelled
 		out.Detail = boundedDetail("opencode: launch fenced: " + shortErr(runErr))
@@ -1909,6 +1922,7 @@ func Run(ctx context.Context, runner *process.Runner, cfg Config, req Request, c
 	finalText := st.text[st.lastText]
 	if len(finalText) > MaxEnvelopeBytes {
 		out.ErrorKind = KindProtocol
+		out.InvalidPayload = true
 		out.Detail = boundedDetail("opencode: developer envelope exceeds 16 KiB")
 		fillUsage(&out, st)
 		return out, nil
@@ -1916,6 +1930,7 @@ func Run(ctx context.Context, runner *process.Runner, cfg Config, req Request, c
 	outcome, summary, blockReason, verr := validateEnvelope(finalText, req.TaskID, req.OpID)
 	if verr != nil {
 		out.ErrorKind = KindProtocol
+		out.InvalidPayload = true
 		out.Detail = boundedDetail("opencode: invalid implementation payload: " + shortErr(verr))
 		fillUsage(&out, st)
 		return out, nil

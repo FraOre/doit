@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/FraOre/doit/internal/native"
 	"github.com/FraOre/doit/internal/process"
 	"github.com/FraOre/doit/internal/state"
 	"github.com/FraOre/doit/internal/validate"
@@ -15,16 +16,19 @@ import (
 )
 
 type runReviewArgs struct {
-	w          *state.Writer
-	store      *workspace.Store
-	runner     *process.Runner
-	task       validate.Task
-	taskID     string
-	candidate  string
-	taskParent string
-	attempt    string
-	parentEnv  []string
-	reviewer   *FakeReviewer
+	w                           *state.Writer
+	store                       *workspace.Store
+	runner                      *process.Runner
+	task                        validate.Task
+	taskID                      string
+	candidate                   string
+	taskParent                  string
+	attempt                     string
+	parentEnv                   []string
+	reviewer                    *FakeReviewer
+	native                      *nativeAgents
+	gateCount                   int
+	gateEvidence, priorFindings string
 	// For independent review after takeover, the caller sets independent=true
 	// and the session handling uses a fresh independent key.
 	independent bool
@@ -38,16 +42,17 @@ type runReviewArgs struct {
 }
 
 type runReviewOut struct {
-	record       InvocationRecord
-	verdict      string
-	handoff      Handoff
-	blockReason  string
-	reviewSeq    uint64
-	launchFailed bool
-	malformed    bool
-	uncertain    bool
-	pauseReason  string
-	diagnostics  string
+	record        InvocationRecord
+	verdict       string
+	handoff       Handoff
+	blockReason   string
+	reviewSeq     uint64
+	launchFailed  bool
+	malformed     bool
+	uncertain     bool
+	pauseReason   string
+	diagnostics   string
+	priorFindings string
 }
 
 func runReviewTurn(ctx context.Context, a *runReviewArgs) (*runReviewOut, error) {
@@ -81,36 +86,10 @@ func runReviewTurn(ctx context.Context, a *runReviewArgs) (*runReviewOut, error)
 		resumeID = snap.Sessions[key]
 	}
 
-	// Prepare the review checkout under a separate unpaid Git intent.
-	gitSeq, err := runGitIntent(w, a.taskID, a.taskParent, a.candidate, a.attempt, a.clocks)
-	if err != nil {
-		return nil, err
+	reviewPath, setup, err := prepareReviewCheckout(ctx, a)
+	if err != nil || setup != nil {
+		return setup, err
 	}
-	gitStart := time.Now()
-	workCtx, cancelWork, git := a.clocks.gitContext(ctx, w, lim)
-	reviewPath, err := a.store.EnsureReview(workCtx, a.taskID, *a.reviewHead, a.candidate, a.parentEnv)
-	expired := workCtx.Err() == context.DeadlineExceeded
-	cancelWork()
-	if git.err != nil {
-		return nil, git.err
-	}
-	detail := "review checkout ready"
-	if err != nil {
-		detail = "review checkout: " + shortMsg(err)
-	}
-	if saveErr := completeGitIntent(w, gitSeq, a.taskID, a.taskParent, a.candidate, detail, time.Since(gitStart).Milliseconds(), err == nil, a.clocks); saveErr != nil {
-		return nil, saveErr
-	}
-	if a.store.ExecutionUncertain() {
-		return &runReviewOut{uncertain: true, diagnostics: detail}, nil
-	}
-	if err != nil {
-		if expired {
-			detail = "limit_reached: active budget exhausted before review"
-		}
-		return &runReviewOut{verdict: "blocked", blockReason: detail}, nil
-	}
-	*a.reviewHead = a.candidate
 
 	deadline := clampAgent(lim, a.clocks.remainingTask(lim), a.clocks.remainingRun(lim))
 	if deadline <= 0 {
@@ -124,10 +103,32 @@ func runReviewTurn(ctx context.Context, a *runReviewArgs) (*runReviewOut, error)
 	}
 	nxt := w.Snapshot()
 	seq := nxt.OpSeqHighWater + 1
+	var prompt string
+	var nativeEvidence *state.NativeSession
+	if a.native != nil {
+		if err := verifyExeIdentity(snap.Approval.ConfigPath, snap.Approval.ConfigSHA256); err != nil {
+			return &runReviewOut{pauseReason: "approval drift: " + shortMsg(err)}, nil
+		}
+		nativeEvidence, err = nativeSession(a.native.evidence.CodexVersion, reviewPath, resumeID, childEnv, false)
+		if err != nil {
+			return &runReviewOut{verdict: "blocked", blockReason: shortMsg(err)}, nil
+		}
+		if err := checkNativeResume(snap, nativeEvidence); err != nil {
+			return &runReviewOut{verdict: "blocked", blockReason: shortMsg(err)}, nil
+		}
+		prompt, err = native.BuildReviewPrompt(a.task, FormatOpID(seq), a.taskParent, a.candidate, a.gateCount, a.gateEvidence, a.priorFindings)
+		if err != nil {
+			return &runReviewOut{verdict: "blocked", blockReason: shortMsg(err)}, nil
+		}
+		deadline = clampAgent(lim, a.clocks.remainingTask(lim), a.clocks.remainingRun(lim))
+		if deadline <= 0 {
+			return &runReviewOut{verdict: "blocked", blockReason: "limit_reached: active budget exhausted"}, nil
+		}
+	}
 	nxt.Revision++
 	nxt.CurrentOperation = state.PaidReviewIntent(seq, a.taskID, allowanceMs(deadline))
 	nxt.CurrentOperation.TaskParent, nxt.CurrentOperation.Candidate = a.taskParent, a.candidate
-	nxt.CurrentOperation.Attempt = a.attempt
+	nxt.CurrentOperation.Attempt, nxt.CurrentOperation.Native = a.attempt, nativeEvidence
 	nxt.Reservations.ReviewerInvocations++
 	nxt.Reservations.ReviewCycles[a.taskID]++
 	for i := range nxt.Tasks {
@@ -143,10 +144,114 @@ func runReviewTurn(ctx context.Context, a *runReviewArgs) (*runReviewOut, error)
 		return nil, err
 	}
 
+	var out *runReviewOut
+	if a.native != nil {
+		out, err = settleNativeReview(launchCtx, a, seq, key, cfg.Model, resumeID, reviewPath, prompt, deadline)
+	} else {
+		out, err = settleFakeReview(launchCtx, a, seq, key, cfg.Model, resumeID, deadline, process.Spec{
+			Path: exe, Args: cfg.Argv[1:], Dir: reviewPath, Env: childEnv,
+		})
+	}
+	if err != nil || out.uncertain || !out.record.Started || (a.clocks.plan != nil && ctx.Err() != nil) {
+		return out, err
+	}
+
+	// The paid result is durable before Git starts. Only a separate, settled
+	// checkout check can make the recorded payload an accepted verdict.
+	checkSeq, err := runGitIntent(w, a.taskID, a.taskParent, a.candidate, a.attempt, a.clocks)
+	if err != nil {
+		return nil, err
+	}
+	checkStart := time.Now()
+	workCtx, cancelWork, git := a.clocks.gitContext(ctx, w, lim)
+	err = a.store.CheckCheckout(workCtx, reviewPath, a.candidate, a.parentEnv)
+	expired := workCtx.Err() == context.DeadlineExceeded
+	cancelWork()
+	if git.err != nil {
+		return nil, git.err
+	}
+	detail := "review checkout unchanged"
+	if err != nil {
+		detail = "review checkout integrity: " + shortMsg(err)
+	}
+	cleanup, cleanupDetail := gitCleanup(w)
+	checkResult := state.Result{
+		Version: state.SnapshotVersion, Seq: checkSeq, RunID: w.RunID(), Kind: state.OpGit, TaskID: a.taskID,
+		TaskParent: a.taskParent, Candidate: a.candidate, Phase: "git:review-checkout",
+		DurationMs: time.Since(checkStart).Milliseconds(), Passed: err == nil,
+		Detail: detail, Cleanup: cleanup, CleanupDetail: cleanupDetail,
+	}
+	if saveErr := finishProcess(w, w.Snapshot(), checkResult, a.clocks); saveErr != nil {
+		return nil, saveErr
+	}
+	if err != nil {
+		switch {
+		case a.store.ExecutionUncertain():
+			out.uncertain, out.diagnostics = true, detail
+		case expired:
+			out.blockReason = "limit_reached: active budget exhausted during review checkout verification"
+		default:
+			out.blockReason = detail
+		}
+		out.verdict, out.launchFailed, out.malformed, out.record.Passed = "", false, false, false
+		return out, nil
+	}
+	if out.verdict != "" {
+		nxt = w.Snapshot()
+		nxt.Revision++
+		nxt.ReviewHistory = append(nxt.ReviewHistory, state.VerdictEvidence{
+			OpSeq: seq, TaskID: a.taskID, Verdict: out.verdict, Candidate: a.candidate, ResultSeq: seq, CheckoutCheckSeq: checkSeq,
+		})
+		a.clocks.applyActive(&nxt, a.taskID)
+		if err := w.Save(nxt); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func prepareReviewCheckout(ctx context.Context, a *runReviewArgs) (string, *runReviewOut, error) {
+	// Prepare the review checkout under a separate unpaid Git intent.
+	w := a.w
+	lim := approvalLimits(w.Snapshot())
+	gitSeq, err := runGitIntent(w, a.taskID, a.taskParent, a.candidate, a.attempt, a.clocks)
+	if err != nil {
+		return "", nil, err
+	}
+	gitStart := time.Now()
+	workCtx, cancelWork, git := a.clocks.gitContext(ctx, w, lim)
+	reviewPath, err := a.store.EnsureReview(workCtx, a.taskID, *a.reviewHead, a.candidate, a.parentEnv)
+	expired := workCtx.Err() == context.DeadlineExceeded
+	cancelWork()
+	if git.err != nil {
+		return "", nil, git.err
+	}
+	detail := "review checkout ready"
+	if err != nil {
+		detail = "review checkout: " + shortMsg(err)
+	}
+	if saveErr := completeGitIntent(w, gitSeq, a.taskID, a.taskParent, a.candidate, detail, time.Since(gitStart).Milliseconds(), err == nil, a.clocks); saveErr != nil {
+		return "", nil, saveErr
+	}
+	if a.store.ExecutionUncertain() {
+		return "", &runReviewOut{uncertain: true, diagnostics: detail}, nil
+	}
+	if err != nil {
+		if expired {
+			detail = "limit_reached: active budget exhausted before review"
+		}
+		return "", &runReviewOut{verdict: "blocked", blockReason: detail}, nil
+	}
+	*a.reviewHead = a.candidate
+
+	return reviewPath, nil, nil
+}
+
+func settleFakeReview(launchCtx context.Context, a *runReviewArgs, seq uint64, key, model, resumeID string, deadline time.Duration, spec process.Spec) (*runReviewOut, error) {
+	w := a.w
 	start := time.Now()
-	pres, runErr, startErr := runManaged(launchCtx, w, a.runner, process.Spec{
-		Path: exe, Args: cfg.Argv[1:], Dir: reviewPath, Env: childEnv, Timeout: deadline, MaxOutput: 1 << 20,
-	})
+	spec.Timeout, spec.MaxOutput = deadline, 1<<20
+	pres, runErr, startErr := runManaged(launchCtx, w, a.runner, spec)
 	if startErr != nil {
 		return nil, startErr
 	}
@@ -154,14 +259,14 @@ func runReviewTurn(ctx context.Context, a *runReviewArgs) (*runReviewOut, error)
 	failure, uncertain := processFailure(pres, runErr)
 	phase := phaseName(a.independent)
 	out := &runReviewOut{reviewSeq: seq, record: InvocationRecord{
-		Seq: seq, Role: state.RoleReviewer, Phase: phase, Deadline: deadline, ResumeID: resumeID, Model: cfg.Model, DurationMs: duration,
+		Seq: seq, Role: state.RoleReviewer, Phase: phase, Deadline: deadline, ResumeID: resumeID, Model: model, DurationMs: duration, Started: pres.Started,
 	}}
 	result := state.Result{
 		Version: state.SnapshotVersion, Seq: seq, RunID: w.RunID(), Kind: state.OpReview, TaskID: a.taskID,
-		TaskParent: a.taskParent, Candidate: a.candidate, Phase: phase, Model: cfg.Model, DurationMs: duration,
+		TaskParent: a.taskParent, Candidate: a.candidate, Phase: phase, Model: model, DurationMs: duration,
 		PID: pres.Pid, PGID: pres.Pid, Cleanup: state.CleanupConfirmed, CleanupDetail: pres.CleanupDetail,
 	}
-	nxt = w.Snapshot()
+	nxt := w.Snapshot()
 	if failure == "" && a.reviewer.next >= len(a.reviewer.Steps) {
 		failure = "fake reviewer produced no verdict"
 	}
@@ -193,7 +298,7 @@ func runReviewTurn(ctx context.Context, a *runReviewArgs) (*runReviewOut, error)
 			if step.Diagnostic != nil {
 				// Diagnostics are supplemental evidence. The checkout
 				// integrity check below still runs when they fail.
-				_ = step.Diagnostic(reviewPath)
+				_ = step.Diagnostic(spec.Dir)
 			}
 		}
 		recordReviewSession(nxt.Sessions, result.SessionID)
@@ -225,63 +330,9 @@ func runReviewTurn(ctx context.Context, a *runReviewArgs) (*runReviewOut, error)
 	if err := finishProcess(w, nxt, result, a.clocks); err != nil {
 		return nil, err
 	}
-	if out.uncertain || !pres.Started || (a.clocks.plan != nil && ctx.Err() != nil) {
-		return out, nil
-	}
-
-	// The paid result is durable before Git starts. Only a separate, settled
-	// checkout check can make the recorded payload an accepted verdict.
-	checkSeq, err := runGitIntent(w, a.taskID, a.taskParent, a.candidate, a.attempt, a.clocks)
-	if err != nil {
-		return nil, err
-	}
-	checkStart := time.Now()
-	workCtx, cancelWork, git = a.clocks.gitContext(ctx, w, lim)
-	err = a.store.CheckCheckout(workCtx, reviewPath, a.candidate, a.parentEnv)
-	expired = workCtx.Err() == context.DeadlineExceeded
-	cancelWork()
-	if git.err != nil {
-		return nil, git.err
-	}
-	detail = "review checkout unchanged"
-	if err != nil {
-		detail = "review checkout integrity: " + shortMsg(err)
-	}
-	cleanup, cleanupDetail := gitCleanup(w)
-	checkResult := state.Result{
-		Version: state.SnapshotVersion, Seq: checkSeq, RunID: w.RunID(), Kind: state.OpGit, TaskID: a.taskID,
-		TaskParent: a.taskParent, Candidate: a.candidate, Phase: "git:review-checkout",
-		DurationMs: time.Since(checkStart).Milliseconds(), Passed: err == nil,
-		Detail: detail, Cleanup: cleanup, CleanupDetail: cleanupDetail,
-	}
-	if saveErr := finishProcess(w, w.Snapshot(), checkResult, a.clocks); saveErr != nil {
-		return nil, saveErr
-	}
-	if err != nil {
-		switch {
-		case a.store.ExecutionUncertain():
-			out.uncertain, out.diagnostics = true, detail
-		case expired:
-			out.blockReason = "limit_reached: active budget exhausted during review checkout verification"
-		default:
-			out.blockReason = detail
-		}
-		out.verdict, out.launchFailed, out.malformed = "", false, false
-		return out, nil
-	}
-	if out.verdict != "" {
-		nxt = w.Snapshot()
-		nxt.Revision++
-		nxt.ReviewHistory = append(nxt.ReviewHistory, state.VerdictEvidence{
-			OpSeq: seq, TaskID: a.taskID, Verdict: out.verdict, Candidate: a.candidate, ResultSeq: seq, CheckoutCheckSeq: checkSeq,
-		})
-		a.clocks.applyActive(&nxt, a.taskID)
-		if err := w.Save(nxt); err != nil {
-			return nil, err
-		}
-	}
 	out.record.Passed = result.Passed
 	return out, nil
+
 }
 
 func fakeVerdict(step ReviewStep, a *runReviewArgs, seq uint64) []byte {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -795,6 +796,9 @@ func checkSameOperationBinding(prevOp, nextOp *Operation) error {
 	if (prevOp.PID != 0 && nextOp.PID != prevOp.PID) || (prevOp.PGID != 0 && nextOp.PGID != prevOp.PGID) {
 		return fmt.Errorf("state: operation %d must retain its started process identity", nextOp.Seq)
 	}
+	if !nativeSessionEqual(prevOp.Native, nextOp.Native) || (prevOp.Native != nil && prevOp.SessionID != "" && nextOp.SessionID != prevOp.SessionID) {
+		return fmt.Errorf("state: operation %d must retain its native launch and session evidence", nextOp.Seq)
+	}
 	if !slices.Equal(nextOp.GateOpSeqs, prevOp.GateOpSeqs) {
 		return fmt.Errorf("state: operation %d must retain its gate references", nextOp.Seq)
 	}
@@ -805,6 +809,14 @@ func checkSameOperationBinding(prevOp, nextOp *Operation) error {
 		return fmt.Errorf("state: operation %d must retain its Git process evidence", nextOp.Seq)
 	}
 	return nil
+}
+
+func nativeSessionEqual(a, b *NativeSession) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.AdapterVersion == b.AdapterVersion && a.Workspace == b.Workspace &&
+		a.ResumeID == b.ResumeID && maps.Equal(a.StoreSelectors, b.StoreSelectors)
 }
 
 func validGitProcessAdvance(previous, next []GitProcess) bool {
@@ -996,6 +1008,9 @@ func operationMatchesResult(op *Operation, res Result) error {
 	}
 	if op.Attempt != "" && res.Attempt != op.Attempt {
 		return fmt.Errorf("state: result %d does not match operation attempt", op.Seq)
+	}
+	if !nativeSessionEqual(op.Native, res.Native) || (op.Native != nil && (op.SessionID != res.SessionID || op.PID != res.PID || op.PGID != res.PGID)) {
+		return fmt.Errorf("state: result %d does not match the native launch or session evidence", op.Seq)
 	}
 	if !slices.Equal(op.GitProcesses, res.GitProcesses) {
 		return fmt.Errorf("state: result %d does not match its Git process evidence", op.Seq)

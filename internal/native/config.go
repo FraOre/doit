@@ -1,7 +1,11 @@
 package native
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 
 	"github.com/FraOre/doit/internal/codex"
@@ -71,6 +75,22 @@ func cloneEnv(m map[string]string) map[string]string {
 func CheckApprovalDrift(res *validate.Result) error {
 	if res == nil {
 		return fmt.Errorf("native: validation result is required")
+	}
+	file, err := os.Open(res.ConfigPath)
+	if err != nil {
+		return fmt.Errorf("native: config approval drift: %w", err)
+	}
+	hash := sha256.New()
+	_, err = io.Copy(hash, io.LimitReader(file, 256<<10+1))
+	file.Close()
+	if err != nil || hex.EncodeToString(hash.Sum(nil)) != res.ConfigSHA256 {
+		return fmt.Errorf("native: config approval drift: file fingerprint mismatch")
+	}
+	if err := codex.VerifyIdentity(res.GitPath, res.GitSHA256); err != nil {
+		return fmt.Errorf("native: git approval drift: %w", err)
+	}
+	if len(res.GatePaths) != len(res.GateSHA256) {
+		return fmt.Errorf("native: gate fingerprint mismatch")
 	}
 	if err := opencode.VerifyIdentity(res.DevPath, res.DevSHA256); err != nil {
 		return fmt.Errorf("native: developer approval drift: %v", err)

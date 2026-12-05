@@ -98,11 +98,12 @@ const (
 
 // Operation kinds that may carry an intent.
 const (
-	OpDevelop = "develop"
-	OpVerify  = "verify"
-	OpReview  = "review"
-	OpPublish = "publish"
-	OpGit     = "git"
+	OpDevelop   = "develop"
+	OpVerify    = "verify"
+	OpReview    = "review"
+	OpPublish   = "publish"
+	OpGit       = "git"
+	OpPreflight = "preflight"
 )
 
 // Operation lifecycle states.
@@ -325,33 +326,42 @@ type GitProcess struct {
 
 // Operation is the persisted intent for one agent, verification or Git step.
 // Gate, review and publication bindings preserve the fields needed for publication.
+// NativeSession records the role-specific launch context for a native turn.
+type NativeSession struct {
+	AdapterVersion string            `json:"adapter_version"`
+	Workspace      string            `json:"workspace"`
+	ResumeID       string            `json:"resume_id,omitempty"`
+	StoreSelectors map[string]string `json:"store_selectors,omitempty"`
+}
+
 type Operation struct {
-	Seq                  uint64       `json:"seq"`
-	Kind                 string       `json:"kind"`
-	TaskID               string       `json:"task_id,omitempty"`
-	Role                 string       `json:"role,omitempty"`
-	Paid                 bool         `json:"paid"`
-	ReservedInvocation   bool         `json:"reserved_invocation,omitempty"`
-	ReservedAttempt      bool         `json:"reserved_attempt,omitempty"`
-	ReservedLead         bool         `json:"reserved_lead_correction,omitempty"`
-	ReservedCycle        bool         `json:"reserved_cycle,omitempty"`
-	InFlightAllowanceMs  int64        `json:"in_flight_allowance_ms"`
-	RunActiveAtIntentMs  int64        `json:"run_active_at_intent_ms,omitempty"`
-	TaskActiveAtIntentMs int64        `json:"task_active_at_intent_ms,omitempty"`
-	PID                  int          `json:"pid,omitempty"`
-	PGID                 int          `json:"pgid,omitempty"`
-	SessionID            string       `json:"session_id,omitempty"`
-	GitProcesses         []GitProcess `json:"git_processes,omitempty"`
-	TaskParent           string       `json:"task_parent,omitempty"`
-	Candidate            string       `json:"candidate,omitempty"`
-	GateOpSeqs           []uint64     `json:"gate_op_seqs,omitempty"`
-	ReviewOpSeq          *uint64      `json:"review_op_seq,omitempty"`
-	ExpectedOld          string       `json:"expected_old,omitempty"`
-	ExpectedNew          string       `json:"expected_new,omitempty"`
-	Attempt              string       `json:"attempt,omitempty"`
-	State                string       `json:"state"`
-	Cleanup              string       `json:"cleanup,omitempty"`
-	CleanupDetail        string       `json:"cleanup_detail,omitempty"`
+	Seq                  uint64         `json:"seq"`
+	Kind                 string         `json:"kind"`
+	TaskID               string         `json:"task_id,omitempty"`
+	Role                 string         `json:"role,omitempty"`
+	Paid                 bool           `json:"paid"`
+	ReservedInvocation   bool           `json:"reserved_invocation,omitempty"`
+	ReservedAttempt      bool           `json:"reserved_attempt,omitempty"`
+	ReservedLead         bool           `json:"reserved_lead_correction,omitempty"`
+	ReservedCycle        bool           `json:"reserved_cycle,omitempty"`
+	InFlightAllowanceMs  int64          `json:"in_flight_allowance_ms"`
+	RunActiveAtIntentMs  int64          `json:"run_active_at_intent_ms,omitempty"`
+	TaskActiveAtIntentMs int64          `json:"task_active_at_intent_ms,omitempty"`
+	PID                  int            `json:"pid,omitempty"`
+	PGID                 int            `json:"pgid,omitempty"`
+	SessionID            string         `json:"session_id,omitempty"`
+	Native               *NativeSession `json:"native,omitempty"`
+	GitProcesses         []GitProcess   `json:"git_processes,omitempty"`
+	TaskParent           string         `json:"task_parent,omitempty"`
+	Candidate            string         `json:"candidate,omitempty"`
+	GateOpSeqs           []uint64       `json:"gate_op_seqs,omitempty"`
+	ReviewOpSeq          *uint64        `json:"review_op_seq,omitempty"`
+	ExpectedOld          string         `json:"expected_old,omitempty"`
+	ExpectedNew          string         `json:"expected_new,omitempty"`
+	Attempt              string         `json:"attempt,omitempty"`
+	State                string         `json:"state"`
+	Cleanup              string         `json:"cleanup,omitempty"`
+	CleanupDetail        string         `json:"cleanup_detail,omitempty"`
 }
 
 // Snapshot is one versioned run record. Revision increases by one per
@@ -389,24 +399,25 @@ type Snapshot struct {
 // Result is one bounded normalized operation outcome stored as an
 // immutable owner-only artifact keyed by operation sequence.
 type Result struct {
-	Version       int          `json:"version"`
-	Seq           uint64       `json:"seq"`
-	RunID         string       `json:"run_id"`
-	Kind          string       `json:"kind"`
-	TaskID        string       `json:"task_id,omitempty"`
-	Passed        bool         `json:"passed"`
-	DurationMs    int64        `json:"duration_ms"`
-	Detail        string       `json:"detail,omitempty"`
-	OutputExcerpt string       `json:"output_excerpt,omitempty"`
-	Cleanup       string       `json:"cleanup"`
-	CleanupDetail string       `json:"cleanup_detail,omitempty"`
-	TaskParent    string       `json:"task_parent,omitempty"`
-	Candidate     string       `json:"candidate,omitempty"`
-	Attempt       string       `json:"attempt,omitempty"`
-	PID           int          `json:"pid,omitempty"`
-	PGID          int          `json:"pgid,omitempty"`
-	SessionID     string       `json:"session_id,omitempty"`
-	GitProcesses  []GitProcess `json:"git_processes,omitempty"`
+	Version       int            `json:"version"`
+	Seq           uint64         `json:"seq"`
+	RunID         string         `json:"run_id"`
+	Kind          string         `json:"kind"`
+	TaskID        string         `json:"task_id,omitempty"`
+	Passed        bool           `json:"passed"`
+	DurationMs    int64          `json:"duration_ms"`
+	Detail        string         `json:"detail,omitempty"`
+	OutputExcerpt string         `json:"output_excerpt,omitempty"`
+	Cleanup       string         `json:"cleanup"`
+	CleanupDetail string         `json:"cleanup_detail,omitempty"`
+	TaskParent    string         `json:"task_parent,omitempty"`
+	Candidate     string         `json:"candidate,omitempty"`
+	Attempt       string         `json:"attempt,omitempty"`
+	PID           int            `json:"pid,omitempty"`
+	PGID          int            `json:"pgid,omitempty"`
+	SessionID     string         `json:"session_id,omitempty"`
+	Native        *NativeSession `json:"native,omitempty"`
+	GitProcesses  []GitProcess   `json:"git_processes,omitempty"`
 	// Observed usage and timing evidence per invocation. Nil means the
 	// measurement was missing and is recorded explicitly as unknown.
 	InputTokens  *int64 `json:"input_tokens,omitempty"`
@@ -706,7 +717,7 @@ func validateOperation(op *Operation) error {
 		return fmt.Errorf("state: operation seq must be positive")
 	}
 	switch op.Kind {
-	case OpDevelop, OpVerify, OpReview, OpPublish, OpGit:
+	case OpDevelop, OpVerify, OpReview, OpPublish, OpGit, OpPreflight:
 	default:
 		return fmt.Errorf("state: operation kind %q is unknown", op.Kind)
 	}
@@ -781,6 +792,14 @@ func validateOperation(op *Operation) error {
 	}
 	if err := checkText(op.SessionID, "operation session_id", maxSessionID); err != nil {
 		return err
+	}
+	if op.Native != nil {
+		if !op.Paid {
+			return fmt.Errorf("state: native launch evidence requires a paid operation")
+		}
+		if err := validateNativeSession(op.Native); err != nil {
+			return err
+		}
 	}
 	if op.TaskParent != "" {
 		if err := checkHex(op.TaskParent, "operation task_parent", true); err != nil {
@@ -874,6 +893,35 @@ func validateGitProcesses(kind string, processes []GitProcess, completed bool) e
 	return nil
 }
 
+func validateNativeSession(s *NativeSession) error {
+	if !filepath.IsAbs(s.Workspace) || len(s.StoreSelectors) > 8 {
+		return fmt.Errorf("state: native launch context is invalid")
+	}
+	if err := checkText(s.Workspace, "native workspace", 4096); err != nil {
+		return err
+	}
+	if err := checkText(s.AdapterVersion, "native adapter version", 256); err != nil {
+		return err
+	}
+	if err := checkText(s.ResumeID, "native resume ID", maxSessionID); err != nil {
+		return err
+	}
+	for key, path := range s.StoreSelectors {
+		switch key {
+		case "HOME", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR":
+		default:
+			return fmt.Errorf("state: unknown native store selector")
+		}
+		if !filepath.IsAbs(path) {
+			return fmt.Errorf("state: native store selector must be absolute")
+		}
+		if err := checkText(path, "native store selector path", 4096); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func validateResult(r Result) error {
 	if r.Version != SnapshotVersion {
 		return fmt.Errorf("state: result has incompatible version %d", r.Version)
@@ -885,7 +933,7 @@ func validateResult(r Result) error {
 		return err
 	}
 	switch r.Kind {
-	case OpDevelop, OpVerify, OpReview, OpPublish, OpGit:
+	case OpDevelop, OpVerify, OpReview, OpPublish, OpGit, OpPreflight:
 	default:
 		return fmt.Errorf("state: result kind %q is unknown", r.Kind)
 	}
@@ -909,6 +957,14 @@ func validateResult(r Result) error {
 	}
 	if err := checkText(r.SessionID, "result session_id", maxSessionID); err != nil {
 		return err
+	}
+	if r.Native != nil {
+		if r.Kind != OpDevelop && r.Kind != OpReview {
+			return fmt.Errorf("state: native result requires a development or review operation")
+		}
+		if err := validateNativeSession(r.Native); err != nil {
+			return err
+		}
 	}
 	if r.Attempt != "" && !slugRe.MatchString(r.Attempt) {
 		return fmt.Errorf("state: result attempt is not a valid name")
@@ -970,7 +1026,7 @@ var resultFields = map[string]bool{
 	"input_tokens": true, "output_tokens": true, "cached_tokens": true,
 	"phase": true, "model": true,
 	"pid": true, "pgid": true, "session_id": true, "attempt": true,
-	"git_processes": true,
+	"git_processes": true, "native": true,
 }
 
 func checkTopFields(data []byte, allowed map[string]bool, what string) error {

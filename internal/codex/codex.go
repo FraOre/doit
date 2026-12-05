@@ -140,6 +140,8 @@ type Request struct {
 	Baseline  *Usage
 	Deadline  time.Duration
 	ParentEnv []string
+	// OnStart observes the paid subprocess only, after any metadata lookup.
+	OnStart func(pid int)
 }
 
 // Observer synchronously records the first trustworthy session ID during the
@@ -201,6 +203,9 @@ type Result struct {
 	Detail        string // bounded diagnostics, never carries secrets
 	Version       string // observed CLI version for session evidence
 	Warning       string // unknown-version warning, empty when pinned
+	Started       bool
+	// InvalidPayload distinguishes model output from native protocol failure.
+	InvalidPayload bool
 }
 
 // Capabilities reports the inference-free preflight for MVP-12 wiring.
@@ -438,6 +443,29 @@ func tomlQuoted(s string) string {
 	return `"` + r + `"`
 }
 
+func validateConfig(cfg Config) error {
+	if strings.TrimSpace(cfg.Model) == "" {
+		return fmt.Errorf("codex: model must be nonblank")
+	}
+	if !utf8.ValidString(cfg.Model) || strings.Contains(cfg.Model, "\x00") {
+		return fmt.Errorf("codex: model is not valid UTF-8")
+	}
+	if cfg.Reasoning != "" {
+		if !reasoningRe.MatchString(cfg.Reasoning) {
+			return fmt.Errorf("codex: reasoning effort must be a simple token")
+		}
+	}
+	if err := ValidateCliArgs(cfg.CliArgs); err != nil {
+		return err
+	}
+	for _, a := range append(append([]string{}, cfg.WrapperArgs...), cfg.CliArgs...) {
+		if strings.Contains(a, "\x00") {
+			return fmt.Errorf("codex: argv must not contain NUL")
+		}
+	}
+	return nil
+}
+
 // validateRequest checks the bounded request fields shared by fresh and
 // resumed turns.
 func validateRequest(cfg Config, req Request) error {
@@ -462,24 +490,8 @@ func validateRequest(cfg Config, req Request) error {
 	if strings.Contains(req.OpID, "/") || strings.Contains(req.OpID, "\x00") {
 		return fmt.Errorf("codex: operation ID must be a safe file name")
 	}
-	if strings.TrimSpace(cfg.Model) == "" {
-		return fmt.Errorf("codex: model must be nonblank")
-	}
-	if !utf8.ValidString(cfg.Model) || strings.Contains(cfg.Model, "\x00") {
-		return fmt.Errorf("codex: model is not valid UTF-8")
-	}
-	if cfg.Reasoning != "" {
-		if !reasoningRe.MatchString(cfg.Reasoning) {
-			return fmt.Errorf("codex: reasoning effort must be a simple token")
-		}
-	}
-	if err := ValidateCliArgs(cfg.CliArgs); err != nil {
+	if err := validateConfig(cfg); err != nil {
 		return err
-	}
-	for _, a := range append(append([]string{}, cfg.WrapperArgs...), cfg.CliArgs...) {
-		if strings.Contains(a, "\x00") {
-			return fmt.Errorf("codex: argv must not contain NUL")
-		}
 	}
 	if req.ResumeSessionID != "" && !validSessionID(req.ResumeSessionID) {
 		return fmt.Errorf("codex: invalid resume session ID")
@@ -704,6 +716,9 @@ func ProbeExecHelp(ctx context.Context, runner *process.Runner, cfg Config, work
 // Unknown versions warn; missing mandatory capabilities fail before inference.
 func Preflight(ctx context.Context, runner *process.Runner, cfg Config, workDir string, parentEnv []string) (Capabilities, error) {
 	var caps Capabilities
+	if err := validateConfig(cfg); err != nil {
+		return caps, err
+	}
 	version, warning, err := ProbeVersion(ctx, runner, cfg, workDir, parentEnv)
 	if err != nil {
 		return caps, err
@@ -1925,7 +1940,9 @@ func Run(ctx context.Context, runner *process.Runner, cfg Config, req Request, c
 			}
 		}
 	}
+	spec.OnStart = req.OnStart
 	pres, runErr := runner.Run(runCtx, spec)
+	out.Started = pres.Started
 	if runErr != nil {
 		out.ErrorKind = KindCancelled
 		out.Detail = boundedDetail("codex: launch fenced: " + shortErr(runErr))
@@ -2138,6 +2155,7 @@ func Run(ctx context.Context, runner *process.Runner, cfg Config, req Request, c
 		verdict, summary, reason, findings, decisions, handoff, verr := validateReviewVerdict(data, req.TaskID, req.OpID, req.CandidateCommit, req.CriteriaCount)
 		if verr != nil {
 			out.ErrorKind = KindProtocol
+			out.InvalidPayload = true
 			out.Detail = boundedDetail("codex: invalid review verdict: " + shortErr(verr))
 			fillUsage(&out, st, req, false)
 			return out, nil
@@ -2156,6 +2174,7 @@ func Run(ctx context.Context, runner *process.Runner, cfg Config, req Request, c
 	outcome, summary, reason, verr := validateDeveloperEnvelope(data, req.TaskID, req.OpID)
 	if verr != nil {
 		out.ErrorKind = KindProtocol
+		out.InvalidPayload = true
 		out.Detail = boundedDetail("codex: invalid implementation payload: " + shortErr(verr))
 		fillUsage(&out, st, req, false)
 		return out, nil

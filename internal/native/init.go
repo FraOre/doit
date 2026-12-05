@@ -106,21 +106,35 @@ func WriteInitFile(configPath string) error {
 		return fmt.Errorf("native: config path is required")
 	}
 	clean := filepath.Clean(configPath)
-	if _, err := os.Lstat(clean); err == nil {
-		return fmt.Errorf("native: config file already exists: %s", clean)
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("native: cannot inspect config path: %v", err)
-	}
 	if dir := filepath.Dir(clean); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return fmt.Errorf("native: cannot create config directory: %v", err)
 		}
 	}
-	if err := os.WriteFile(clean, Template(), 0o600); err != nil {
+	f, err := os.OpenFile(clean, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		if os.IsExist(err) {
+			return fmt.Errorf("native: config file already exists: %s", clean)
+		}
 		return fmt.Errorf("native: cannot write config template: %v", err)
 	}
-	if err := os.Chmod(clean, 0o600); err != nil {
+	created := true
+	defer func() {
+		if created {
+			_ = os.Remove(clean)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
 		return fmt.Errorf("native: cannot set config permissions: %v", err)
 	}
+	if _, err := f.Write(Template()); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("native: cannot write config template: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("native: cannot write config template: %v", err)
+	}
+	created = false
 	return nil
 }

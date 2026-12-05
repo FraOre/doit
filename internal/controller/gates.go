@@ -30,12 +30,13 @@ type runGateArgs struct {
 }
 
 type runGateOut struct {
-	passed        bool
-	blocked       bool
-	failureDetail string
-	uncertain     bool
-	records       []InvocationRecord
-	gateSeqs      []uint64
+	passed         bool
+	blocked        bool
+	failureDetail  string
+	failureCommand string
+	uncertain      bool
+	records        []InvocationRecord
+	gateSeqs       []uint64
 }
 
 func runGateSuite(ctx context.Context, a *runGateArgs) (*runGateOut, error) {
@@ -89,6 +90,7 @@ func runGateSuite(ctx context.Context, a *runGateArgs) (*runGateOut, error) {
 		command := fmt.Sprintf("gate %s command %q cwd %q", gate.Name, gate.Argv, gate.Cwd)
 		dir, err := gateDirectory(verifyPath, gate.Cwd)
 		if err != nil {
+			out.failureCommand = command
 			out.failureDetail = command + ": " + shortMsg(err)
 			return out, nil
 		}
@@ -138,6 +140,7 @@ func runGateSuite(ctx context.Context, a *runGateArgs) (*runGateOut, error) {
 			Detail: "gate " + gate.Name + " passed", OutputExcerpt: boundedExcerpt(append(pres.Stdout, pres.Stderr...)),
 		}
 		if !passed {
+			out.failureCommand = command
 			out.failureDetail = "verification failed: " + command + ": " + failure
 			if result.OutputExcerpt != "" {
 				out.failureDetail += "\n" + result.OutputExcerpt

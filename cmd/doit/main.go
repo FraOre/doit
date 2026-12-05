@@ -234,6 +234,18 @@ func gitRoot(dir string) (string, error) {
 }
 
 func initLocationWarning(repoRoot, configPath string) string {
+	parent := filepath.Dir(configPath)
+	for dir := parent; ; dir = filepath.Dir(dir) {
+		resolved, err := filepath.EvalSymlinks(dir)
+		if err == nil {
+			tail, _ := filepath.Rel(dir, configPath)
+			configPath = filepath.Join(resolved, tail)
+			break
+		}
+		if !os.IsNotExist(err) || filepath.Dir(dir) == dir {
+			break
+		}
+	}
 	rel, err := filepath.Rel(repoRoot, configPath)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return ""
@@ -244,15 +256,15 @@ func initLocationWarning(repoRoot, configPath string) string {
 }
 
 func gitIsTracked(repoRoot, rel string) bool {
-	cmd := exec.Command("git", "ls-files", "--", rel)
+	cmd := exec.Command("git", "--literal-pathspecs", "ls-files", "-z", "--", rel)
 	cmd.Dir = repoRoot
 	cmd.Env = []string{"GIT_TERMINAL_PROMPT=0", "PATH=" + os.Getenv("PATH")}
 	out, err := cmd.Output()
 	if err != nil {
 		return false
 	}
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		if strings.TrimSpace(line) == strings.TrimSpace(rel) {
+	for _, path := range strings.Split(string(out), "\x00") {
+		if path == rel {
 			return true
 		}
 	}

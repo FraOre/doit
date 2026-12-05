@@ -19,28 +19,11 @@ type Handoff struct {
 	RegressionTests         string
 }
 
-// Complete reports whether every handoff field is nonblank.
 func (h Handoff) Complete() bool {
-	return strings.TrimSpace(h.Defects) != "" &&
-		strings.TrimSpace(h.AffectedFiles) != "" &&
-		strings.TrimSpace(h.RecommendedFixes) != "" &&
-		strings.TrimSpace(h.PreservationConstraints) != "" &&
-		strings.TrimSpace(h.AcceptanceCriteria) != "" &&
-		strings.TrimSpace(h.RegressionTests) != ""
-}
-
-// Empty reports whether every handoff field is blank.
-func (h Handoff) Empty() bool {
-	return strings.TrimSpace(h.Defects) == "" &&
-		strings.TrimSpace(h.AffectedFiles) == "" &&
-		strings.TrimSpace(h.RecommendedFixes) == "" &&
-		strings.TrimSpace(h.PreservationConstraints) == "" &&
-		strings.TrimSpace(h.AcceptanceCriteria) == "" &&
-		strings.TrimSpace(h.RegressionTests) == ""
+	return strings.TrimSpace(h.Defects) != "" && strings.TrimSpace(h.AffectedFiles) != "" && strings.TrimSpace(h.RecommendedFixes) != "" && strings.TrimSpace(h.PreservationConstraints) != "" && strings.TrimSpace(h.AcceptanceCriteria) != "" && strings.TrimSpace(h.RegressionTests) != ""
 }
 
 // boundUTF8 truncates s to at most limit bytes at a UTF-8 boundary.
-// It reports whether truncation occurred.
 func boundUTF8(s string, limit int) (string, bool) {
 	if len(s) <= limit {
 		return s, false
@@ -52,88 +35,90 @@ func boundUTF8(s string, limit int) (string, bool) {
 	return s[:cut], true
 }
 
-// gateSection renders bounded gate evidence for a correction prompt.
-func gateSection(command, diagnostics string) string {
-	var b strings.Builder
-	b.WriteString("Gate failure:\n")
-	cmd, cmdTrunc := boundUTF8(command, 1024)
-	b.WriteString("command: " + cmd + "\n")
-	if cmdTrunc {
-		b.WriteString("[command truncated]\n")
-	}
-	diag, diagTrunc := boundUTF8(diagnostics, 4<<10)
-	b.WriteString("diagnostics:\n" + diag + "\n")
-	if diagTrunc {
-		b.WriteString("[diagnostics truncated]\n")
-	}
-	return b.String()
+type promptBuilder struct {
+	b        strings.Builder
+	evidence strings.Builder
 }
 
-// BuildDeveloperPrompt renders the bounded developer prompt for one turn.
-// It carries the approved task context needed for a fresh session. A
-// correction carries either the self-contained review handoff or the failed
-// gate command with bounded diagnostics. Identity, approved requirements
-// and blocking actions come first; evidence is bounded with truncation
-// signals. An oversized required envelope is an input failure.
-func BuildDeveloperPrompt(task validate.Task, opID string, handoff *Handoff, gateCommand, gateDiagnostics string) (string, error) {
+func (p *promptBuilder) optional(label, value string) {
+	if value != "" {
+		fmt.Fprintf(&p.evidence, "%s%s\n", label, strings.ToValidUTF8(value, "�"))
+	}
+}
+
+func requiredString(name, value string) error {
+	if !utf8.ValidString(value) {
+		return fmt.Errorf("native: %s is not valid UTF-8", name)
+	}
+	return nil
+}
+
+func requiredHandoffField(name, value string) error {
+	if err := requiredString("handoff "+name, value); err != nil {
+		return err
+	}
+	if len(value) > 1<<10 {
+		return fmt.Errorf("native: handoff %s exceeds 1 KiB", name)
+	}
+	return nil
+}
+
+func requiredTask(task validate.Task) error {
+	for _, field := range []struct{ name, value string }{{"task ID", task.ID}, {"title", task.Title}, {"instructions", task.Instructions}} {
+		if err := requiredString(field.name, field.value); err != nil {
+			return err
+		}
+	}
+	for _, c := range task.AcceptanceCriteria {
+		if err := requiredString("acceptance criterion", c); err != nil {
+			return err
+		}
+	}
+	for _, c := range task.Constraints {
+		if err := requiredString("constraint", c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func finishPrompt(kind string, p *promptBuilder) (string, error) {
+	out := p.b.String()
+	if !utf8.ValidString(out) {
+		return "", fmt.Errorf("native: %s prompt is not valid UTF-8", kind)
+	}
+	if len(out) > MaxPromptBytes {
+		return "", fmt.Errorf("native: %s prompt exceeds 16 KiB (%d bytes)", kind, len(out))
+	}
+	evidence := p.evidence.String()
+	remaining := MaxPromptBytes - len(out)
+	if len(evidence) <= remaining {
+		return out + evidence, nil
+	}
+	const marker = "\n[optional evidence truncated]\n"
+	if remaining < len(marker) {
+		return out, nil
+	}
+	evidence, _ = boundUTF8(evidence, remaining-len(marker))
+	return out + evidence + marker, nil
+}
+
+// BuildDeveloperPrompt renders a bounded developer prompt. Approved task
+// content and all handoff fields are required and never truncated. Optional
+// gate diagnostics may be trimmed; the failed gate command is preserved.
+func BuildDeveloperPrompt(task validate.Task, opID string, handoff *Handoff, gateCommand, gateDiagnostics string, priorDiagnostics ...string) (string, error) {
 	if strings.TrimSpace(task.ID) == "" || strings.TrimSpace(opID) == "" {
 		return "", fmt.Errorf("native: task and operation IDs are required")
 	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "Task %s (operation %s)\n", task.ID, opID)
-	if strings.TrimSpace(task.Title) != "" {
-		t, trunc := boundUTF8(task.Title, 1024)
-		fmt.Fprintf(&b, "Title: %s\n", t)
-		if trunc {
-			b.WriteString("[title truncated]\n")
-		}
+	if err := requiredTask(task); err != nil {
+		return "", err
 	}
-	instr, instrTrunc := boundUTF8(task.Instructions, 4<<10)
-	b.WriteString("Instructions:\n" + instr + "\n")
-	if instrTrunc {
-		b.WriteString("[instructions truncated]\n")
-	}
-	if len(task.AcceptanceCriteria) > 0 {
-		b.WriteString("Acceptance criteria:\n")
-		for i, c := range task.AcceptanceCriteria {
-			v, trunc := boundUTF8(c, 1024)
-			fmt.Fprintf(&b, "%d. %s\n", i+1, v)
-			if trunc {
-				b.WriteString("[criterion truncated]\n")
-			}
-		}
-	}
-	if len(task.Constraints) > 0 {
-		b.WriteString("Constraints:\n")
-		for _, c := range task.Constraints {
-			v, trunc := boundUTF8(c, 1024)
-			fmt.Fprintf(&b, "- %s\n", v)
-			if trunc {
-				b.WriteString("[constraint truncated]\n")
-			}
-		}
-	}
-	if len(task.Verification) > 0 {
-		b.WriteString("Verification (orchestrator runs the full suite after your turn; run only the minimum targeted tests):\n")
-		for _, g := range task.Verification {
-			argv, trunc := boundUTF8(strings.Join(g.Argv, " "), 1024)
-			fmt.Fprintf(&b, "- %s: %s (cwd %s)\n", g.Name, argv, g.Cwd)
-			if trunc {
-				b.WriteString("[verification truncated]\n")
-			}
-		}
-	}
-	b.WriteString("Report exactly one final JSON envelope {version, task_id, operation_id, outcome, summary, block_reason}.\n")
-	b.WriteString("Outcome is \"ready\" (sealable) or \"blocked\" (owner-level impediment in block_reason). Do not change approved requirements.\n")
-	if handoff != nil && !handoff.Empty() {
+	var fields []struct{ name, value string }
+	if handoff != nil {
 		if !handoff.Complete() {
 			return "", fmt.Errorf("native: incomplete correction handoff cannot drive a fresh turn")
 		}
-		b.WriteString("Correction handoff (self-contained, from structured review):\n")
-		fields := []struct {
-			name  string
-			value string
-		}{
+		fields = []struct{ name, value string }{
 			{"defects", handoff.Defects},
 			{"affected_files", handoff.AffectedFiles},
 			{"recommended_fixes", handoff.RecommendedFixes},
@@ -141,80 +126,110 @@ func BuildDeveloperPrompt(task validate.Task, opID string, handoff *Handoff, gat
 			{"acceptance_criteria", handoff.AcceptanceCriteria},
 			{"regression_tests", handoff.RegressionTests},
 		}
-		for _, f := range fields {
-			v, trunc := boundUTF8(f.value, 1024)
-			fmt.Fprintf(&b, "%s: %s\n", f.name, v)
-			if trunc {
-				fmt.Fprintf(&b, "[%s truncated]\n", f.name)
+		for _, field := range fields {
+			if err := requiredHandoffField(field.name, field.value); err != nil {
+				return "", err
 			}
 		}
-	} else if strings.TrimSpace(gateCommand) != "" || strings.TrimSpace(gateDiagnostics) != "" {
-		b.WriteString(gateSection(gateCommand, gateDiagnostics))
 	}
-	out := b.String()
-	if !utf8.ValidString(out) {
-		return "", fmt.Errorf("native: prompt is not valid UTF-8")
+	if strings.TrimSpace(gateCommand) == "" && strings.TrimSpace(gateDiagnostics) != "" {
+		return "", fmt.Errorf("native: gate diagnostics require a failed gate command")
+	} else if err := requiredString("gate command", gateCommand); err != nil {
+		return "", err
 	}
-	if len(out) > MaxPromptBytes {
-		return "", fmt.Errorf("native: prompt exceeds 16 KiB (%d bytes)", len(out))
+
+	var p promptBuilder
+	fmt.Fprintf(&p.b, "Task %s (operation %s)\n", task.ID, opID)
+	if strings.TrimSpace(task.Title) != "" {
+		fmt.Fprintf(&p.b, "Title: %s\n", task.Title)
 	}
-	return out, nil
+	fmt.Fprintf(&p.b, "Instructions:\n%s\n", task.Instructions)
+	if len(task.AcceptanceCriteria) > 0 {
+		p.b.WriteString("Acceptance criteria:\n")
+		for i, c := range task.AcceptanceCriteria {
+			fmt.Fprintf(&p.b, "%d. %s\n", i+1, c)
+		}
+	}
+	if len(task.Constraints) > 0 {
+		p.b.WriteString("Constraints:\n")
+		for _, c := range task.Constraints {
+			fmt.Fprintf(&p.b, "- %s\n", c)
+		}
+	}
+	if len(task.Verification) > 0 {
+		p.b.WriteString("Verification (orchestrator runs the full suite after your turn; run only the minimum targeted tests):\n")
+		for _, g := range task.Verification {
+			fmt.Fprintf(&p.b, "- %s: %q (cwd %q)\n", g.Name, g.Argv, g.Cwd)
+		}
+	}
+	p.b.WriteString("Report exactly one final JSON envelope {version, task_id, operation_id, outcome, summary, block_reason}.\n")
+	p.b.WriteString("Outcome is \"ready\" (sealable) or \"blocked\" (owner-level impediment in block_reason). Do not change approved requirements.\n")
+	if len(fields) > 0 {
+		p.b.WriteString("Correction handoff (self-contained, from structured review):\n")
+		for _, field := range fields {
+			fmt.Fprintf(&p.b, "%s: %s\n", field.name, field.value)
+		}
+	}
+	if strings.TrimSpace(gateCommand) != "" {
+		p.b.WriteString("Gate failure:\ncommand: ")
+		p.b.WriteString(gateCommand)
+		p.b.WriteByte('\n')
+		p.optional("Gate diagnostics: ", gateDiagnostics)
+	}
+	for _, evidence := range priorDiagnostics {
+		p.optional("Prior attempt diagnostics: ", evidence)
+	}
+	return finishPrompt("developer", &p)
 }
 
-// BuildReviewPrompt renders the bounded review prompt for the immutable
-// candidate. It carries the task, previous approved commit, candidate ID
-// and bounded gate evidence so the reviewer can inspect the candidate and
-// Git diff locally.
-func BuildReviewPrompt(task validate.Task, opID, taskParent, candidate, gateEvidence string) (string, error) {
+// BuildReviewPrompt preserves the required gate-pass summary. Gate details
+// and prior findings are supplemental evidence and may be truncated.
+func BuildReviewPrompt(task validate.Task, opID, taskParent, candidate string, gateCount int, gateEvidence string, priorFindings ...string) (string, error) {
 	if strings.TrimSpace(task.ID) == "" || strings.TrimSpace(opID) == "" {
 		return "", fmt.Errorf("native: task and operation IDs are required")
 	}
 	if strings.TrimSpace(candidate) == "" {
 		return "", fmt.Errorf("native: review requires a candidate commit")
 	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "Review task %s (operation %s)\n", task.ID, opID)
+	if gateCount <= 0 {
+		return "", fmt.Errorf("native: review requires passing gate evidence")
+	}
+	if err := requiredTask(task); err != nil {
+		return "", err
+	}
+	if err := requiredString("candidate commit", candidate); err != nil {
+		return "", err
+	}
+	var p promptBuilder
+	fmt.Fprintf(&p.b, "Review task %s (operation %s)\n", task.ID, opID)
 	if strings.TrimSpace(task.Title) != "" {
-		t, trunc := boundUTF8(task.Title, 1024)
-		fmt.Fprintf(&b, "Title: %s\n", t)
-		if trunc {
-			b.WriteString("[title truncated]\n")
-		}
+		fmt.Fprintf(&p.b, "Title: %s\n", task.Title)
 	}
-	instr, instrTrunc := boundUTF8(task.Instructions, 4<<10)
-	b.WriteString("Task instructions:\n" + instr + "\n")
-	if instrTrunc {
-		b.WriteString("[instructions truncated]\n")
-	}
+	fmt.Fprintf(&p.b, "Task instructions:\n%s\n", task.Instructions)
 	if strings.TrimSpace(taskParent) != "" {
-		fmt.Fprintf(&b, "Previous approved commit: %s\n", strings.TrimSpace(taskParent))
+		fmt.Fprintf(&p.b, "Previous approved commit: %s\n", strings.TrimSpace(taskParent))
 	}
-	fmt.Fprintf(&b, "Candidate commit under review (immutable): %s\n", strings.TrimSpace(candidate))
-	b.WriteString("Inspect the candidate and its diff locally. Run only targeted diagnostic tests within the review checkout isolation.\n")
-	if strings.TrimSpace(gateEvidence) != "" {
-		ev, trunc := boundUTF8(gateEvidence, 4<<10)
-		b.WriteString("Gate evidence (mandatory suite passed):\n" + ev + "\n")
-		if trunc {
-			b.WriteString("[gate evidence truncated]\n")
-		}
-	}
+	fmt.Fprintf(&p.b, "Candidate commit under review (immutable): %s\n", strings.TrimSpace(candidate))
+	p.b.WriteString("Inspect the candidate and its diff locally. Run only targeted diagnostic tests within the review checkout isolation.\n")
 	if len(task.AcceptanceCriteria) > 0 {
-		b.WriteString("Acceptance criteria:\n")
+		p.b.WriteString("Acceptance criteria:\n")
 		for i, c := range task.AcceptanceCriteria {
-			v, trunc := boundUTF8(c, 1024)
-			fmt.Fprintf(&b, "%d. %s\n", i+1, v)
-			if trunc {
-				b.WriteString("[criterion truncated]\n")
-			}
+			fmt.Fprintf(&p.b, "%d. %s\n", i+1, c)
 		}
 	}
-	b.WriteString("Return exactly one review verdict JSON object per the embedded schema (version, task_id, operation_id, candidate_commit, verdict, summary, block_reason, findings, decisions, correction_handoff).\n")
-	out := b.String()
-	if !utf8.ValidString(out) {
-		return "", fmt.Errorf("native: review prompt is not valid UTF-8")
+	if len(task.Constraints) > 0 {
+		p.b.WriteString("Constraints:\n")
+		for _, c := range task.Constraints {
+			fmt.Fprintf(&p.b, "- %s\n", c)
+		}
 	}
-	if len(out) > MaxPromptBytes {
-		return "", fmt.Errorf("native: review prompt exceeds 16 KiB (%d bytes)", len(out))
+	p.b.WriteString("Return exactly one review verdict JSON object per the embedded schema (version, task_id, operation_id, candidate_commit, verdict, summary, block_reason, findings, decisions, correction_handoff).\n")
+	fmt.Fprintf(&p.b, "Mandatory verification passed. Gates passed: %d.\n", gateCount)
+	if strings.TrimSpace(gateEvidence) != "" {
+		p.optional("Gate details:\n", gateEvidence)
 	}
-	return out, nil
+	for _, finding := range priorFindings {
+		p.optional("Prior finding: ", finding)
+	}
+	return finishPrompt("review", &p)
 }

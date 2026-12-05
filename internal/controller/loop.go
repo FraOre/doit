@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/FraOre/doit/internal/native"
 	"github.com/FraOre/doit/internal/process"
 	"github.com/FraOre/doit/internal/state"
 	"github.com/FraOre/doit/internal/validate"
@@ -20,6 +22,7 @@ import (
 // subprocess. Missing token measurements stay nil to record unknown
 // explicitly.
 type InvocationRecord struct {
+	Started    bool
 	Seq        uint64
 	Role       string
 	Phase      string
@@ -36,34 +39,39 @@ type InvocationRecord struct {
 
 // Outcome is the durable single-task result.
 type Outcome struct {
-	RunID         string
-	RunStatus     string
-	TaskID        string
-	TaskState     string
-	Candidate     string
-	TaskParent    string
-	ApprovedTip   string
-	NoChange      bool
-	BlockReason   string
-	GateHistory   []state.GateEvidence
-	ReviewHistory []state.VerdictEvidence
-	Reservations  state.Reservations
-	Usage         map[string]state.RoleUsage
-	Invocations   []InvocationRecord
-	RunActiveMs   int64
-	TaskActiveMs  int64
+	NativeEvidence *native.PreflightResult
+	RunID          string
+	RunStatus      string
+	TaskID         string
+	TaskState      string
+	Candidate      string
+	TaskParent     string
+	ApprovedTip    string
+	NoChange       bool
+	BlockReason    string
+	GateHistory    []state.GateEvidence
+	ReviewHistory  []state.VerdictEvidence
+	Reservations   state.Reservations
+	Usage          map[string]state.RoleUsage
+	Invocations    []InvocationRecord
+	RunActiveMs    int64
+	TaskActiveMs   int64
 }
 
-// StartOptions carries the approved inputs and fake harnesses for the
+// StartOptions carries the approved inputs and agent selection for the
 // internal single-task entry point.
 type StartOptions struct {
-	Validation *validate.Result
-	StateRoot  string
-	ParentEnv  []string
-	Developer  *FakeDeveloper
-	Reviewer   *FakeReviewer
-	Developers map[string]*FakeDeveloper
-	Reviewers  map[string]*FakeReviewer
+	// Native enables the supervised native adapters for RunSingleTask.
+	Native bool
+	// ReportNativePreflight reports durable compatibility evidence before paid work.
+	ReportNativePreflight func(native.PreflightResult)
+	Validation            *validate.Result
+	StateRoot             string
+	ParentEnv             []string
+	Developer             *FakeDeveloper
+	Reviewer              *FakeReviewer
+	Developers            map[string]*FakeDeveloper
+	Reviewers             map[string]*FakeReviewer
 }
 
 func sessionKey(role, taskID string) string {
@@ -99,8 +107,8 @@ func clampGate(lim validate.Limits, gate validate.Gate, remainingTask, remaining
 	return d
 }
 
-// RunSingleTask executes the first simulated single-task workflow. It
-// rejects multitask plans in this slice.
+// RunSingleTask executes the accepted single-task workflow with the selected
+// supervised native or simulated adapters.
 func RunSingleTask(ctx context.Context, opts StartOptions) (*Outcome, error) {
 	if opts.Validation == nil {
 		return nil, fmt.Errorf("controller: validation result is required")
@@ -114,12 +122,18 @@ func RunSingleTask(ctx context.Context, opts StartOptions) (*Outcome, error) {
 	if res.TaskOrder[0] != taskID {
 		return nil, fmt.Errorf("controller: task order mismatch")
 	}
-	if opts.Developer == nil || opts.Reviewer == nil {
+	if !opts.Native && (opts.Developer == nil || opts.Reviewer == nil) {
 		return nil, fmt.Errorf("controller: fake harnesses are required")
 	}
 	canonState, err := state.CanonicalRoot(opts.StateRoot)
 	if err != nil {
 		return nil, err
+	}
+	if opts.Native {
+		if canonState != res.StateRoot || res.ApprovalDigest == "" || opts.Developer != nil || opts.Reviewer != nil {
+			return nil, fmt.Errorf("controller: native execution requires validated inputs and the approved state root")
+		}
+		opts.ParentEnv = slices.Clone(opts.ParentEnv)
 	}
 	w, err := state.CreateRunFromValidation(canonState, res)
 	if err != nil {
@@ -196,7 +210,43 @@ func RunSingleTask(ctx context.Context, opts StartOptions) (*Outcome, error) {
 	runner := process.New()
 	var invocations []InvocationRecord
 	var handoff Handoff
-	var gateFailure, reviewHead string
+	var gateFailure, gateCommand, agentFailure, reviewHead, priorFindings string
+	var agents *nativeAgents
+	if opts.Native {
+		var reviewPath string
+		reviewPath, reviewSetup, err := prepareReviewCheckout(ctx, &runReviewArgs{
+			w: w, store: store, taskID: taskID, taskParent: parent, candidate: parent,
+			parentEnv: opts.ParentEnv, clocks: clocks, reviewHead: &reviewHead,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if reviewSetup != nil {
+			if reviewSetup.uncertain {
+				err = pauseTask(w, taskID, reviewSetup.diagnostics, clocks)
+			} else {
+				err = blockTask(w, store, taskID, reviewSetup.blockReason, clocks)
+			}
+			if err != nil {
+				return nil, err
+			}
+			return singleTaskOutcome(w, store, nil, clocks)
+		}
+		var hold string
+		agents, hold, err = preflightNative(ctx, w, runner, res, taskID, devPath, reviewPath, opts.ParentEnv, clocks)
+		if err != nil {
+			return nil, err
+		}
+		if opts.ReportNativePreflight != nil {
+			opts.ReportNativePreflight(agents.evidence)
+		}
+		if hold != "" {
+			if err := pauseTask(w, taskID, hold, clocks); err != nil {
+				return nil, err
+			}
+			return outcomeWithNative(w, store, nil, clocks, agents)
+		}
+	}
 	for {
 		snap = w.Snapshot()
 		if ctx.Err() != nil {
@@ -250,7 +300,8 @@ func RunSingleTask(ctx context.Context, opts StartOptions) (*Outcome, error) {
 		turn, err := runImplementationTurn(ctx, &runImplArgs{
 			w: w, store: store, runner: runner, task: task, taskID: taskID, implementer: implementer,
 			parentEnv: opts.ParentEnv, dev: opts.Developer, clocks: clocks,
-			lastHandoff: handoff, lastGateFailure: gateFailure,
+			lastHandoff: handoff, lastGateFailure: gateFailure, lastGateCommand: gateCommand,
+			lastAgentFailure: agentFailure, native: agents,
 		})
 		if err != nil {
 			return nil, err
@@ -271,6 +322,10 @@ func RunSingleTask(ctx context.Context, opts StartOptions) (*Outcome, error) {
 			}
 			break
 		}
+		if turn.pauseReason != "" {
+			err = pauseTask(w, taskID, turn.pauseReason, clocks)
+			break
+		}
 		if turn.blocked {
 			if err := blockTask(w, store, taskID, turn.blockReason, clocks); err != nil {
 				return nil, err
@@ -280,10 +335,14 @@ func RunSingleTask(ctx context.Context, opts StartOptions) (*Outcome, error) {
 		if turn.launchFailed {
 			// Retain the last review handoff until another candidate is
 			// ready. The fresh correction also gets this failure evidence.
-			gateFailure = turn.diagnostics
+			if agents == nil {
+				gateFailure = turn.diagnostics
+			} else {
+				agentFailure = turn.diagnostics
+			}
 			continue
 		}
-		handoff, gateFailure = Handoff{}, ""
+		handoff, gateFailure, gateCommand, agentFailure = Handoff{}, "", "", ""
 		gates, err := runGateSuite(ctx, &runGateArgs{
 			w: w, store: store, runner: runner, task: task, taskID: taskID,
 			candidate: turn.candidate, taskParent: turn.taskParent, attempt: turn.attempt,
@@ -312,7 +371,10 @@ func RunSingleTask(ctx context.Context, opts StartOptions) (*Outcome, error) {
 				}
 				break
 			}
-			gateFailure = gates.failureDetail
+			gateFailure, gateCommand = gates.failureDetail, gates.failureCommand
+			if agents != nil && gateCommand == "" {
+				agentFailure, gateFailure = gateFailure, ""
+			}
 			continue
 		}
 
@@ -321,6 +383,7 @@ func RunSingleTask(ctx context.Context, opts StartOptions) (*Outcome, error) {
 				w: w, store: store, runner: runner, task: task, taskID: taskID, candidate: turn.candidate,
 				taskParent: turn.taskParent, attempt: turn.attempt, parentEnv: opts.ParentEnv, reviewer: opts.Reviewer,
 				independent: implementer == "lead", reviewHead: &reviewHead, clocks: clocks,
+				native: agents, gateCount: len(gates.gateSeqs), gateEvidence: formatGateEvidence(gates.records), priorFindings: priorFindings,
 			})
 			if err != nil {
 				return nil, err
@@ -339,6 +402,7 @@ func RunSingleTask(ctx context.Context, opts StartOptions) (*Outcome, error) {
 				continue
 			case review.verdict == "changes_requested":
 				handoff = review.handoff
+				priorFindings = review.priorFindings
 			case review.verdict == "approved":
 				err = publishApproved(ctx, w, store, task, taskID, turn.candidate, turn.taskParent, gates.gateSeqs, review.reviewSeq, turn.attempt, clocks, opts.ParentEnv)
 			default:
@@ -356,7 +420,15 @@ func RunSingleTask(ctx context.Context, opts StartOptions) (*Outcome, error) {
 	if err != nil {
 		return nil, err
 	}
-	return singleTaskOutcome(w, store, invocations, clocks)
+	return outcomeWithNative(w, store, invocations, clocks, agents)
+}
+
+func outcomeWithNative(w *state.Writer, store *workspace.Store, invocations []InvocationRecord, clocks *activeClocks, agents *nativeAgents) (*Outcome, error) {
+	out, err := singleTaskOutcome(w, store, invocations, clocks)
+	if err == nil && agents != nil {
+		out.NativeEvidence = &agents.evidence
+	}
+	return out, err
 }
 
 func finishSetup(ctx context.Context, w *state.Writer, store *workspace.Store, step, mutation string, start time.Time, workErr, setupErr error, clocks *activeClocks) error {
@@ -510,18 +582,21 @@ func integrityHold(w *state.Writer, taskID, reason string, clocks *activeClocks)
 
 // runImplArgs bundles one implementation turn.
 type runImplArgs struct {
-	w               *state.Writer
-	store           *workspace.Store
-	runner          *process.Runner
-	task            validate.Task
-	taskID          string
-	implementer     string
-	parentEnv       []string
-	dev             *FakeDeveloper
-	lastHandoff     Handoff
-	lastGateFailure string
-	generation      string
-	clocks          *activeClocks
+	w                *state.Writer
+	store            *workspace.Store
+	runner           *process.Runner
+	task             validate.Task
+	taskID           string
+	implementer      string
+	parentEnv        []string
+	dev              *FakeDeveloper
+	lastHandoff      Handoff
+	lastGateFailure  string
+	lastGateCommand  string
+	lastAgentFailure string
+	native           *nativeAgents
+	generation       string
+	clocks           *activeClocks
 }
 
 type runImplOut struct {
@@ -545,6 +620,7 @@ type implementationProcess struct {
 	ctx                     context.Context
 	cancel                  context.CancelFunc
 	spec                    process.Spec
+	prompt                  string
 }
 
 func runImplementationTurn(ctx context.Context, a *runImplArgs) (*runImplOut, error) {
@@ -554,11 +630,15 @@ func runImplementationTurn(ctx context.Context, a *runImplArgs) (*runImplOut, er
 	}
 	defer invocation.cancel()
 	start := time.Now()
-	pres, runErr, startErr := runManaged(invocation.ctx, a.w, a.runner, invocation.spec)
-	if startErr != nil {
-		return nil, startErr
+	if a.native != nil {
+		out, err = settleNativeImplementation(a, invocation, start)
+	} else {
+		pres, runErr, startErr := runManaged(invocation.ctx, a.w, a.runner, invocation.spec)
+		if startErr != nil {
+			return nil, startErr
+		}
+		out, err = settleImplementation(a, invocation, pres, runErr, time.Since(start).Milliseconds())
 	}
-	out, err = settleImplementation(a, invocation, pres, runErr, time.Since(start).Milliseconds())
 	if err != nil || !out.record.Passed {
 		return out, err
 	}
@@ -648,6 +728,38 @@ func prepareImplementation(ctx context.Context, a *runImplArgs, background bool)
 	}
 	nxt := w.Snapshot()
 	seq := nxt.OpSeqHighWater + 1
+	var prompt string
+	var nativeEvidence *state.NativeSession
+	if a.native != nil {
+		if err := verifyExeIdentity(snap.Approval.ConfigPath, snap.Approval.ConfigSHA256); err != nil {
+			return nil, &runImplOut{pauseReason: "approval drift: " + shortMsg(err)}, nil
+		}
+		developer := role == state.RoleDeveloper
+		version := a.native.evidence.CodexVersion
+		if developer {
+			version = a.native.evidence.OpenCodeVersion
+		}
+		nativeEvidence, err = nativeSession(version, devPath, resumeID, childEnv, developer)
+		if err != nil {
+			return nil, &runImplOut{blocked: true, blockReason: shortMsg(err)}, nil
+		}
+		if err := checkNativeResume(snap, nativeEvidence); err != nil {
+			return nil, &runImplOut{blocked: true, blockReason: shortMsg(err)}, nil
+		}
+		var handoff *native.Handoff
+		if HandoffComplete(a.lastHandoff) {
+			h := native.Handoff(a.lastHandoff)
+			handoff = &h
+		}
+		prompt, err = native.BuildDeveloperPrompt(a.task, FormatOpID(seq), handoff, a.lastGateCommand, a.lastGateFailure, a.lastAgentFailure)
+		if err != nil {
+			return nil, &runImplOut{blocked: true, blockReason: shortMsg(err)}, nil
+		}
+		deadline = clampAgent(lim, a.clocks.remainingTask(lim), a.clocks.remainingRun(lim))
+		if deadline <= 0 {
+			return nil, &runImplOut{blocked: true, blockReason: "limit_reached: active budget exhausted"}, nil
+		}
+	}
 	nxt.Revision++
 	var op *state.Operation
 	if role == state.RoleDeveloper {
@@ -659,7 +771,7 @@ func prepareImplementation(ctx context.Context, a *runImplArgs, background bool)
 		nxt.Reservations.ReviewerInvocations++
 		nxt.Reservations.LeadCorrections[a.taskID]++
 	}
-	op.TaskParent = knownParent
+	op.TaskParent, op.Native = knownParent, nativeEvidence
 	a.clocks.anchorIntent(op)
 	if background {
 		nxt.Operations = append(nxt.Operations, op)
@@ -679,7 +791,7 @@ func prepareImplementation(ctx context.Context, a *runImplArgs, background bool)
 	}
 	return &implementationProcess{
 		seq: seq, role: role, key: key, phase: phaseFor(a.implementer), model: cfg.Model,
-		resumeID: resumeID, parent: knownParent, deadline: deadline, ctx: launchCtx, cancel: cancelLaunch,
+		resumeID: resumeID, parent: knownParent, deadline: deadline, ctx: launchCtx, cancel: cancelLaunch, prompt: prompt,
 		spec: process.Spec{Path: exe, Args: cfg.Argv[1:], Dir: devPath, Env: childEnv, Timeout: deadline, MaxOutput: 1 << 20},
 	}, nil, nil
 }
@@ -690,7 +802,7 @@ func settleImplementation(a *runImplArgs, invocation *implementationProcess, pre
 	resumeID, knownParent, deadline := invocation.resumeID, invocation.parent, invocation.deadline
 	failure, uncertain := processFailure(pres, runErr)
 	out := &runImplOut{record: InvocationRecord{
-		Seq: seq, Role: role, Phase: phase, Deadline: deadline, ResumeID: resumeID, Model: invocation.model, DurationMs: duration,
+		Seq: seq, Role: role, Phase: phase, Deadline: deadline, ResumeID: resumeID, Model: invocation.model, DurationMs: duration, Started: pres.Started,
 	}}
 	result := state.Result{
 		Version: state.SnapshotVersion, Seq: seq, RunID: w.RunID(), Kind: state.OpDevelop, TaskID: a.taskID,

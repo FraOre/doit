@@ -308,12 +308,41 @@ func TestInitCLI(t *testing.T) {
 		if fi.Mode().Perm()&0o077 != 0 {
 			t.Fatalf("init file must be owner-only, got %o", fi.Mode().Perm())
 		}
+		before, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatal(err)
+		}
 		var stdout2, stderr2 bytes.Buffer
 		if got := run([]string{"--state-dir", stateDir, "init", "--repo", repoDir, "--config", target}, &stdout2, &stderr2); got != 2 {
 			t.Fatalf("overwrite status=%d want 2", got)
 		}
 		if !strings.Contains(stderr2.String(), "already exists") {
 			t.Fatalf("overwrite stderr=%q", stderr2.String())
+		}
+		after, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(after) != string(before) {
+			t.Fatalf("overwrite changed existing config")
+		}
+	})
+
+	t.Run("warns on unignored location through repository alias", func(t *testing.T) {
+		alias := filepath.Join(t.TempDir(), "alias")
+		if err := os.Symlink(repoDir, alias); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(alias, "nested", "config.json")
+		var stdout, stderr bytes.Buffer
+		if got := run([]string{"init", "--repo", repoDir, "--config", target}, &stdout, &stderr); got != 0 {
+			t.Fatalf("init status=%d stderr=%q", got, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "not ignored") {
+			t.Fatalf("expected unignored warning, got %q", stderr.String())
+		}
+		if err := os.Remove(target); err != nil {
+			t.Fatal(err)
 		}
 	})
 

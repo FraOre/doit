@@ -16,13 +16,15 @@ The compatibility baselines are OpenCode 2.4.3 and Codex CLI 0.172.0.
 - Run bounded, inference-free adapter probes before the first paid launch
   on start or resume. Use the approved executable, wrapper, worktree and
   profile. Record actual versions and capability evidence, warn on unknown
-  versions, and fail closed on missing mandatory capabilities or approval
-  drift. A native protocol incompatibility or uncertain cleanup holds the
+  versions, and recheck all approved fingerprints after the probes before
+  reserving any paid turn. Missing mandatory capabilities, approval drift,
+  native protocol incompatibility or uncertain cleanup hold the
   run before another agent launches.
 - Render bounded prompts from the approved task and operation context.
   Carry a self-contained correction handoff or bounded gate evidence into
-  fresh correction turns. Bind review to the immutable candidate and record
-  the observed native session synchronously through the controller. Default
+  fresh correction turns. Require the gate-pass summary in review prompts
+  and bound supplemental gate details. Bind review to the immutable candidate
+  and record the observed native session synchronously through the controller. Default
   to fresh developer turns and task-local review reuse. Apply the approved
   alternatives and require exact native resume evidence.
 - Give each Codex operation a private artifact directory and a new operation
@@ -55,8 +57,57 @@ The compatibility baselines are OpenCode 2.4.3 and Codex CLI 0.172.0.
   five minutes per subprocess, and at most twenty minutes of total active
   time. Stop on a hold, candidate approval, or budget exhaustion. Run the
   experiment once per authorization, with no automatic rerun.
-- After authorization, run
-  `DOIT_REAL_AGENT_TESTS=1 go test ./... -run '^TestRealNativeSmoke$' -count=1`.
-  Record actual versions, invocation counts, gate result, verdict or hold,
-  and any behavior left unverified. If authorization is pending, record
-  the experiment as pending and preserve the fake acceptance evidence.
+- Use the guarded command below after authorization. Record actual versions,
+  invocation counts, gate result, verdict or hold, and any behavior left
+  unverified. If authorization is pending, record the experiment as pending
+  and preserve the fake acceptance evidence.
+
+## Supervised smoke inputs
+
+Both the fake acceptance flow and the opt-in experiment call the same
+single-task controller with the native adapters. The controller records
+capability evidence before paid work, reserves each turn durably, and uses
+its existing checkout, gate, and private publication flow. Its results
+distinguish reserved turns from subprocesses that actually started.
+
+Prepare a new standalone Git repository with one initial commit, no
+remotes, and a clean working tree. Add a regular `.doit-disposable`
+marker containing `disposable`. Keep the plan and private config outside
+the repository. Use a single deterministic task and an empty owner-only
+state directory with mode `0700`. Set the approved configuration's
+`developer_invocations` and `reviewer_invocations` to at most 2 each,
+`agent_timeout` and `verification_timeout` to at most `5m`, and
+`task_timeout` and `run_timeout` to at most `20m`. Lead implementation
+shares the Codex review budget.
+
+Use the installed native ID for OpenCode Go Muse Spark 1.3 Contributor with
+`reasoning` set to `xhigh`. Point the developer entrypoint and its
+role-specific environment at the owner's isolated personal OpenCode
+profile. Set the reviewer model to `gpt-6.2-sol` with `reasoning` set to
+`medium` and select the approved Codex profile independently. Use a PATH
+consisting of absolute directories.
+
+Set `DOIT_REAL_SMOKE_REPO`, `DOIT_REAL_SMOKE_PLAN`,
+`DOIT_REAL_SMOKE_CONFIG`, and `DOIT_REAL_SMOKE_STATE` to those absolute
+paths. Obtain the approval digest without agent inference.
+
+```sh
+go run ./cmd/doit --state-dir "$DOIT_REAL_SMOKE_STATE" validate \
+  --repo "$DOIT_REAL_SMOKE_REPO" --plan "$DOIT_REAL_SMOKE_PLAN" \
+  --config "$DOIT_REAL_SMOKE_CONFIG"
+```
+
+After the owner explicitly authorizes this experiment, set
+`DOIT_REAL_SMOKE_APPROVAL_DIGEST` to that exact digest and run once under
+supervision. The test claims the approved private state directory before
+starting the controller. Preserve the directory and its claim after any
+outcome.
+
+```sh
+DOIT_REAL_AGENT_TESTS=1 DOIT_REAL_SMOKE_AUTHORIZATION=1 \
+  go test ./... -run '^TestRealNativeSmoke$' -count=1 -timeout=25m -v
+```
+
+The real experiment remains pending separate authorization. Fake
+acceptance does not establish interoperability with the owner's installed
+native CLIs or profile.

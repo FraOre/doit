@@ -1,20 +1,5 @@
-// Package native wires the accepted OpenCode and Codex adapters into the
-// supervised single-task harness for MVP-12.
-//
-// The package keeps native execution inside the supervised harness: every
-// paid turn runs through the shared managed runner, bounded inference-free
-// probes run before the first paid launch, prompts are bounded, Codex
-// operations use private artifact directories with fresh operation IDs, and
-// review stays bound to the immutable candidate. The controller's
-// single-writer, reservation, deadline, verification and
-// candidate-publication boundaries are preserved by construction: the harness
-// checks the execution fence, reserves invocations before spawn, clamps
-// deadlines, runs gates directly with no LLM active and requires exact
-// candidate, gate and review evidence before publication.
-//
-// Compatibility baselines are OpenCode 2.4.3 and Codex CLI 0.172.0 per
-// ADR 0001. Unknown versions warn; missing mandatory capabilities or
-// approval drift fail closed before inference.
+// Package native supplies approved adapter configuration, compatibility probes,
+// and prompt rendering for the supervised single-task controller.
 package native
 
 import "time"
